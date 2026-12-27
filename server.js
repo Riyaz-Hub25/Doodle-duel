@@ -1,0 +1,684 @@
+"use strict";
+
+const crypto = require("node:crypto");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const express = require("express");
+const { Server } = require("socket.io");
+
+const POSITIONS = [1, 2, 3, 4, 5];
+const ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const ROOM_CODE_LENGTH = 6;
+const NAME_LIMIT = 18;
+
+function createGameServer(options = {}) {
+    const app = express();
+    const server = http.createServer(app);
+    const socketOptions = {};
+    const allowedOrigins = (options.allowedOrigins || process.env.ALLOWED_ORIGINS || "")
+        .split(",")
+        .map(origin => origin.trim())
+        .filter(Boolean);
+    if (allowedOrigins.length) {
+        socketOptions.cors = { origin: allowedOrigins };
+    }
+    const io = new Server(server, socketOptions);
+    const rooms = new Map();
+    const requestWindows = new Map();
+    const turnDisconnectGraceMs = options.turnDisconnectGraceMs ?? 30000;
+    const transferTimeoutMs = options.transferTimeoutMs ?? 60000;
+    const idleRoomMs = options.idleRoomMs ?? 60 * 60 * 1000;
+    const rollRandomInt = options.rollRandomInt || crypto.randomInt;
+
+    app.get("/health", (_request, response) => {
+        response.json({ ok: true });
+    });
+
+    app.get("/", sendWorkspaceFile("index.html"));
+    app.get("/index.html", sendWorkspaceFile("index.html"));
+    app.get("/style.css", sendWorkspaceFile("style.css"));
+    app.get("/script.js", sendWorkspaceFile("script.js"));
+    app.get("/favicon.ico", (_request, response) => response.status(204).end());
+
+    function sendWorkspaceFile(fileName) {
+        const filePath = path.join(__dirname, fileName);
+        return (_request, response, next) => {
+            response.set("Cache-Control", "no-store");
+            response.sendFile(filePath, error => {
+                if (error) next(error);
+            });
+        };
+    }
+
+    function acknowledge(callback, result) {
+        if (typeof callback === "function") callback(result);
+    }
+
+    function withinRateLimit(socket, action, maximum, windowMs) {
+        const now = Date.now();
+        const address = socket.handshake.address || "unknown";
+        const key = `${address}:${action}`;
+        const recent = (requestWindows.get(key) || []).filter(timestamp =>
+            now - timestamp < windowMs
+        );
+        if (recent.length >= maximum) {
+            requestWindows.set(key, recent);
+            return false;
+        }
+        recent.push(now);
+        requestWindows.set(key, recent);
+        if (requestWindows.size > 5000) {
+            for (const [entry, timestamps] of requestWindows) {
+                if (!timestamps.length || now - timestamps[timestamps.length - 1] >= windowMs) {
+                    requestWindows.delete(entry);
+                }
+            }
+        }
+        return true;
+    }
+
+    function fail(callback, error) {
+        acknowledge(callback, { ok: false, error });
+    }
+
+    function validObject(value) {
+        return value !== null && typeof value === "object" && !Array.isArray(value);
+    }
+
+    function makeToken() {
+        return crypto.randomBytes(32).toString("hex");
+    }
+
+    function tokenHash(token) {
+        return crypto.createHash("sha256").update(token).digest();
+    }
+
+    function tokenMatches(token, storedHash) {
+        if (typeof token !== "string" || !/^[a-f0-9]{64}$/i.test(token)) return false;
+        return crypto.timingSafeEqual(tokenHash(token), storedHash);
+    }
+
+    function normalizeName(value, fallback) {
+        if (typeof value !== "string") return fallback;
+        const cleaned = Array.from(value.replace(/[\u0000-\u001f\u007f]/g, "").trim())
+            .slice(0, NAME_LIMIT)
+            .join("");
+        return cleaned || fallback;
+    }
+
+    function emptyPlayerState() {
+        return {
+            positions: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 },
+            eliminated: { 1: false, 2: false, 3: false, 4: false, 5: false },
+            ammo: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }
+        };
+    }
+
+    function makePlayer(name, index, socket, token) {
+        return {
+            id: crypto.randomUUID(),
+            tokenHash: tokenHash(token),
+            socketId: socket.id,
+            connected: true,
+            name: normalizeName(name, `Player ${index + 1}`),
+            ...emptyPlayerState()
+        };
+    }
+
+    function isEliminated(player) {
+        return POSITIONS.every(position => player.eliminated[position]);
+    }
+
+    function hasAmmo(player) {
+        return POSITIONS.some(position =>
+            player.ammo[position] > 0 && !player.eliminated[position]
+        );
+    }
+
+    function publicRoom(room) {
+        const pendingTransfer = room.pendingTransfer
+            ? {
+                playerId: room.pendingTransfer.playerId,
+                playerName: room.players.find(player =>
+                    player.id === room.pendingTransfer.playerId
+                )?.name || "Player",
+                fromPos: room.pendingTransfer.fromPos,
+                bullets: room.pendingTransfer.bullets,
+                options: [...room.pendingTransfer.options]
+            }
+            : null;
+
+        return {
+            code: room.code,
+            hostPlayerId: room.hostPlayerId,
+            maxPlayers: room.maxPlayers,
+            phase: room.phase,
+            players: room.players.map(player => ({
+                id: player.id,
+                name: player.name,
+                connected: player.connected,
+                positions: { ...player.positions },
+                eliminated: { ...player.eliminated },
+                ammo: { ...player.ammo }
+            })),
+            currentPlayer: room.currentPlayer,
+            hasRolled: room.hasRolled,
+            canEndTurn: room.canEndTurn,
+            lastRoll: room.lastRoll ? { ...room.lastRoll } : null,
+            pendingTransfer,
+            winnerId: room.winnerId,
+            winnerName: room.winnerName
+        };
+    }
+
+    function emitRoom(room, event = null) {
+        io.to(room.code).emit("room_state", {
+            room: publicRoom(room),
+            event
+        });
+    }
+
+    function normalizedRoomCode(value) {
+        if (typeof value !== "string") return null;
+        const code = value.trim().toUpperCase();
+        const allowed = new RegExp(`^[${ROOM_ALPHABET}]{${ROOM_CODE_LENGTH}}$`);
+        return allowed.test(code) ? code : null;
+    }
+
+    function generateRoomCode() {
+        let code;
+        do {
+            code = Array.from({ length: ROOM_CODE_LENGTH }, () =>
+                ROOM_ALPHABET[crypto.randomInt(ROOM_ALPHABET.length)]
+            ).join("");
+        } while (rooms.has(code));
+        return code;
+    }
+
+    function getMembership(socket) {
+        const code = socket.data.roomCode;
+        const playerId = socket.data.playerId;
+        const room = typeof code === "string" ? rooms.get(code) : null;
+        const player = room?.players.find(candidate => candidate.id === playerId);
+        if (!room || !player || !player.connected || player.socketId !== socket.id) {
+            return null;
+        }
+        return { room, player };
+    }
+
+    function isCurrentPlayer(room, player) {
+        return room.players[room.currentPlayer]?.id === player.id;
+    }
+
+    function clearRoomTimer(room, key) {
+        if (room[key]) {
+            clearTimeout(room[key]);
+            room[key] = null;
+        }
+    }
+
+    function clearTimers(room) {
+        clearRoomTimer(room, "turnTimer");
+        clearRoomTimer(room, "transferTimer");
+        clearRoomTimer(room, "idleTimer");
+    }
+
+    function deleteRoom(room) {
+        clearTimers(room);
+        rooms.delete(room.code);
+    }
+
+    function scheduleIdleCleanup(room) {
+        clearRoomTimer(room, "idleTimer");
+        if (room.players.some(player => player.connected)) return;
+        room.idleTimer = setTimeout(() => {
+            if (!room.players.some(player => player.connected)) deleteRoom(room);
+        }, idleRoomMs);
+        room.idleTimer.unref?.();
+    }
+
+    function scheduleDisconnectedTurn(room) {
+        clearRoomTimer(room, "turnTimer");
+        const player = room.players[room.currentPlayer];
+        if (!player || player.connected || room.phase !== "playing" || room.pendingTransfer) return;
+
+        room.turnTimer = setTimeout(() => {
+            const current = room.players[room.currentPlayer];
+            if (room.phase !== "playing" || current?.id !== player.id || current.connected) return;
+            room.canEndTurn = true;
+            advanceTurn(room, "turn_skipped");
+        }, turnDisconnectGraceMs);
+        room.turnTimer.unref?.();
+    }
+
+    function advanceTurn(room, eventType = "turn_changed") {
+        if (!room.players.length || room.phase !== "playing") return;
+        clearRoomTimer(room, "turnTimer");
+
+        for (let offset = 1; offset <= room.players.length; offset++) {
+            const candidateIndex = (room.currentPlayer + offset) % room.players.length;
+            if (!isEliminated(room.players[candidateIndex])) {
+                room.currentPlayer = candidateIndex;
+                break;
+            }
+        }
+        room.hasRolled = false;
+        room.canEndTurn = false;
+        room.lastRoll = null;
+        scheduleDisconnectedTurn(room);
+        emitRoom(room, { type: eventType, playerId: room.players[room.currentPlayer]?.id });
+    }
+
+    function createRoom(socket, payload, callback) {
+        if (typeof callback !== "function") return;
+        if (!validObject(payload)) return fail(callback, "Invalid room details.");
+        if (!withinRateLimit(socket, "create", 6, 60000)) {
+            return fail(callback, "Too many rooms created. Please wait a minute.");
+        }
+        if (socket.data.roomCode) return fail(callback, "Leave your current room first.");
+        if (!Number.isInteger(payload.maxPlayers) || payload.maxPlayers < 2 || payload.maxPlayers > 5) {
+            return fail(callback, "Choose between 2 and 5 players.");
+        }
+
+        const code = generateRoomCode();
+        const token = makeToken();
+        const player = makePlayer(payload.playerName, 0, socket, token);
+        const room = {
+            code,
+            hostPlayerId: player.id,
+            maxPlayers: payload.maxPlayers,
+            phase: "lobby",
+            players: [player],
+            currentPlayer: 0,
+            hasRolled: false,
+            canEndTurn: false,
+            lastRoll: null,
+            pendingTransfer: null,
+            winnerId: null,
+            winnerName: null,
+            turnTimer: null,
+            transferTimer: null,
+            idleTimer: null
+        };
+        rooms.set(code, room);
+        socket.join(code);
+        socket.data.roomCode = code;
+        socket.data.playerId = player.id;
+        acknowledge(callback, {
+            ok: true,
+            roomCode: code,
+            playerId: player.id,
+            token,
+            room: publicRoom(room)
+        });
+    }
+
+    function joinRoom(socket, payload, callback) {
+        if (typeof callback !== "function") return;
+        if (!validObject(payload)) return fail(callback, "Invalid room details.");
+        if (!withinRateLimit(socket, "join", 12, 60000)) {
+            return fail(callback, "Too many join attempts. Please wait a minute.");
+        }
+        if (socket.data.roomCode) return fail(callback, "Leave your current room first.");
+        const code = normalizedRoomCode(payload.roomCode);
+        if (!code) return fail(callback, "Enter a valid 6-character room code.");
+        const room = rooms.get(code);
+        if (!room) return fail(callback, "Room not found. Check the code and try again.");
+        if (room.phase !== "lobby") return fail(callback, "This game has already started.");
+        if (room.players.length >= room.maxPlayers) return fail(callback, "This room is full.");
+
+        const token = makeToken();
+        const player = makePlayer(payload.playerName, room.players.length, socket, token);
+        if (!room.players.some(candidate => candidate.connected)) {
+            room.hostPlayerId = player.id;
+        }
+        room.players.push(player);
+        clearRoomTimer(room, "idleTimer");
+        socket.join(code);
+        socket.data.roomCode = code;
+        socket.data.playerId = player.id;
+
+        acknowledge(callback, {
+            ok: true,
+            roomCode: code,
+            playerId: player.id,
+            token,
+            room: publicRoom(room)
+        });
+        emitRoom(room, { type: "player_joined", playerId: player.id });
+    }
+
+    function startGame(socket, callback) {
+        if (typeof callback !== "function") return;
+        const membership = getMembership(socket);
+        if (!membership) return fail(callback, "You are no longer connected to that room.");
+        const { room, player } = membership;
+        if (room.phase !== "lobby") return fail(callback, "This room is not waiting to start.");
+        if (room.hostPlayerId !== player.id) return fail(callback, "Only the host can start the game.");
+        if (room.players.filter(candidate => candidate.connected).length < 2) {
+            return fail(callback, "At least two connected players are needed.");
+        }
+
+        room.phase = "playing";
+        room.currentPlayer = room.players.findIndex(candidate => candidate.connected);
+        room.hasRolled = false;
+        room.canEndTurn = false;
+        room.pendingTransfer = null;
+        emitRoom(room, { type: "game_started" });
+        acknowledge(callback, { ok: true });
+    }
+
+    function rollDice(socket, callback) {
+        if (typeof callback !== "function") return;
+        const membership = getMembership(socket);
+        if (!membership) return fail(callback, "You are no longer connected to that room.");
+        const { room, player } = membership;
+        if (room.phase !== "playing" || !isCurrentPlayer(room, player)) {
+            return fail(callback, "It is not your turn.");
+        }
+        if (room.pendingTransfer) return fail(callback, "Wait for the bullet transfer to finish.");
+        if (room.hasRolled) return fail(callback, "You have already rolled this turn.");
+
+        const roll = rollRandomInt(1, 6);
+        const stage = player.positions[roll];
+        let message;
+        if (player.eliminated[roll]) {
+            message = `Rolled ${roll} → Position ${roll} was eliminated — no effect.`;
+        } else if (stage < 5) {
+            player.positions[roll]++;
+            if (player.positions[roll] === 5) {
+                player.ammo[roll] = 1;
+                message = `Rolled ${roll} → Position ${roll}: Gun Hero unlocked! +1 bullet.`;
+            } else {
+                message = `Rolled ${roll} → Position ${roll}: ${["Empty", "Head", "Body", "Face", "Gun Hero"][player.positions[roll]]} added.`;
+            }
+        } else {
+            player.ammo[roll]++;
+            message = `Rolled ${roll} → Position ${roll}: +1 bullet (${player.ammo[roll]} total).`;
+        }
+
+        room.hasRolled = true;
+        room.canEndTurn = true;
+        room.lastRoll = { playerId: player.id, roll, message };
+        emitRoom(room, { type: "roll", playerId: player.id, roll, message });
+        acknowledge(callback, { ok: true });
+    }
+
+    function attack(socket, payload, callback) {
+        if (typeof callback !== "function") return;
+        if (!validObject(payload)) return fail(callback, "Invalid attack.");
+        const membership = getMembership(socket);
+        if (!membership) return fail(callback, "You are no longer connected to that room.");
+        const { room, player: attacker } = membership;
+        if (room.phase !== "playing" || !isCurrentPlayer(room, attacker)) {
+            return fail(callback, "It is not your turn.");
+        }
+        if (room.pendingTransfer) return fail(callback, "Wait for the bullet transfer to finish.");
+        const { fromPos, targetPlayerId, targetPos } = payload;
+        if (!POSITIONS.includes(fromPos) || !POSITIONS.includes(targetPos)
+            || typeof targetPlayerId !== "string") {
+            return fail(callback, "Choose valid positions to attack.");
+        }
+        if (attacker.positions[fromPos] !== 5 || attacker.eliminated[fromPos]
+            || attacker.ammo[fromPos] <= 0) {
+            return fail(callback, "That shooter has no ammunition.");
+        }
+
+        const target = room.players.find(candidate => candidate.id === targetPlayerId);
+        if (!target || target.id === attacker.id
+            || target.positions[targetPos] < 4 || target.eliminated[targetPos]) {
+            return fail(callback, "Choose a live enemy position with a gun.");
+        }
+
+        attacker.ammo[fromPos]--;
+        const rescueBullets = target.ammo[targetPos];
+        target.positions[targetPos] = 0;
+        target.eliminated[targetPos] = true;
+        target.ammo[targetPos] = 0;
+        room.canEndTurn = true;
+
+        const allEnemiesOut = room.players.every(candidate =>
+            candidate.id === attacker.id || isEliminated(candidate)
+        );
+        if (allEnemiesOut) {
+            room.phase = "finished";
+            room.winnerId = attacker.id;
+            room.winnerName = attacker.name;
+            room.pendingTransfer = null;
+            clearRoomTimer(room, "turnTimer");
+            clearRoomTimer(room, "transferTimer");
+        } else if (rescueBullets > 0) {
+            const otherGuns = POSITIONS.filter(position =>
+                position !== targetPos
+                && target.positions[position] >= 4
+                && !target.eliminated[position]
+            );
+            if (otherGuns.length) {
+                room.pendingTransfer = {
+                    playerId: target.id,
+                    fromPos: targetPos,
+                    bullets: rescueBullets,
+                    options: otherGuns
+                };
+                room.transferTimer = setTimeout(() => {
+                    if (!room.pendingTransfer || room.pendingTransfer.playerId !== target.id) return;
+                    room.pendingTransfer = null;
+                    room.transferTimer = null;
+                    scheduleDisconnectedTurn(room);
+                    emitRoom(room, { type: "transfer_expired", playerId: target.id });
+                }, transferTimeoutMs);
+                room.transferTimer.unref?.();
+            }
+        }
+
+        const impactWords = ["POW!", "ZAP!", "BAM!", "ZORCH!", "KA-BOOM!"];
+        emitRoom(room, {
+            type: "attack",
+            attackerId: attacker.id,
+            attackerName: attacker.name,
+            targetPlayerId: target.id,
+            targetPlayerName: target.name,
+            targetPos,
+            title: impactWords[crypto.randomInt(impactWords.length)],
+            message: `💥 ${target.name.toUpperCase()} — Position ${targetPos} ELIMINATED!`,
+            winnerId: allEnemiesOut ? attacker.id : null,
+            winnerName: allEnemiesOut ? attacker.name : null
+        });
+        acknowledge(callback, { ok: true });
+    }
+
+    function completeTransfer(socket, payload, callback, skip = false) {
+        if (typeof callback !== "function") return;
+        if (!skip && !validObject(payload)) return fail(callback, "Invalid transfer choice.");
+        const membership = getMembership(socket);
+        if (!membership) return fail(callback, "You are no longer connected to that room.");
+        const { room, player } = membership;
+        const pending = room.pendingTransfer;
+        if (!pending || pending.playerId !== player.id) {
+            return fail(callback, "There is no bullet transfer waiting for you.");
+        }
+
+        if (!skip) {
+            const toPos = payload.toPos;
+            if (!POSITIONS.includes(toPos) || !pending.options.includes(toPos)
+                || player.eliminated[toPos] || player.positions[toPos] < 4) {
+                return fail(callback, "Choose one of the available gun positions.");
+            }
+            player.ammo[toPos] += pending.bullets;
+            if (player.positions[toPos] === 4) player.positions[toPos] = 5;
+        }
+
+        clearRoomTimer(room, "transferTimer");
+        room.pendingTransfer = null;
+        scheduleDisconnectedTurn(room);
+        emitRoom(room, {
+            type: skip ? "transfer_skipped" : "transfer_completed",
+            playerId: player.id
+        });
+        acknowledge(callback, { ok: true });
+    }
+
+    function nextTurn(socket, callback) {
+        if (typeof callback !== "function") return;
+        const membership = getMembership(socket);
+        if (!membership) return fail(callback, "You are no longer connected to that room.");
+        const { room, player } = membership;
+        if (room.phase !== "playing" || !isCurrentPlayer(room, player)) {
+            return fail(callback, "It is not your turn.");
+        }
+        if (!room.canEndTurn) return fail(callback, "Roll or make an attack before ending your turn.");
+        if (room.pendingTransfer) return fail(callback, "Wait for the bullet transfer to finish.");
+        advanceTurn(room);
+        acknowledge(callback, { ok: true });
+    }
+
+    function restartGame(socket, callback) {
+        if (typeof callback !== "function") return;
+        const membership = getMembership(socket);
+        if (!membership) return fail(callback, "You are no longer connected to that room.");
+        const { room, player } = membership;
+        if (room.phase !== "finished") return fail(callback, "The game has not finished.");
+        if (room.hostPlayerId !== player.id) return fail(callback, "Only the host can start a rematch.");
+        if (room.players.filter(candidate => candidate.connected).length < 2) {
+            return fail(callback, "At least two connected players are needed for a rematch.");
+        }
+
+        room.players.forEach(candidate => Object.assign(candidate, emptyPlayerState()));
+        room.phase = "playing";
+        room.currentPlayer = room.players.findIndex(candidate => candidate.connected);
+        room.hasRolled = false;
+        room.canEndTurn = false;
+        room.lastRoll = null;
+        room.pendingTransfer = null;
+        room.winnerId = null;
+        room.winnerName = null;
+        emitRoom(room, { type: "game_started" });
+        acknowledge(callback, { ok: true });
+    }
+
+    function leaveRoom(socket, callback) {
+        if (typeof callback !== "function") return;
+        const membership = getMembership(socket);
+        if (!membership) return fail(callback, "You are not in a room.");
+        const { room, player } = membership;
+        if (room.phase === "playing") {
+            return fail(callback, "You cannot leave an active game. You can reconnect if disconnected.");
+        }
+
+        room.players = room.players.filter(candidate => candidate.id !== player.id);
+        socket.leave(room.code);
+        delete socket.data.roomCode;
+        delete socket.data.playerId;
+        if (room.hostPlayerId === player.id) {
+            room.hostPlayerId = room.players.find(candidate => candidate.connected)?.id || null;
+        }
+        if (room.players.length === 0) {
+            deleteRoom(room);
+        } else {
+            emitRoom(room, { type: "player_left", playerId: player.id });
+            scheduleIdleCleanup(room);
+        }
+        acknowledge(callback, { ok: true });
+    }
+
+    function reconnectRoom(socket, payload, callback) {
+        if (typeof callback !== "function") return;
+        if (!validObject(payload) || socket.data.roomCode) {
+            return fail(callback, "Invalid reconnect request.");
+        }
+        if (!withinRateLimit(socket, "reconnect", 12, 60000)) {
+            return fail(callback, "Too many reconnect attempts. Please wait a minute.");
+        }
+        const code = normalizedRoomCode(payload.roomCode);
+        const room = code ? rooms.get(code) : null;
+        if (!room || typeof payload.token !== "string") {
+            return fail(callback, "Room or reconnect session not found.");
+        }
+        const player = room.players.find(candidate => tokenMatches(payload.token, candidate.tokenHash));
+        if (!player) return fail(callback, "Reconnect session not found. Create or join a room again.");
+        if (player.connected && player.socketId !== socket.id) {
+            io.sockets.sockets.get(player.socketId)?.disconnect(true);
+        }
+
+        player.socketId = socket.id;
+        player.connected = true;
+        socket.data.roomCode = room.code;
+        socket.data.playerId = player.id;
+        socket.join(room.code);
+        clearRoomTimer(room, "idleTimer");
+        if (room.players[room.currentPlayer]?.id === player.id) {
+            clearRoomTimer(room, "turnTimer");
+        }
+        acknowledge(callback, {
+            ok: true,
+            roomCode: room.code,
+            playerId: player.id,
+            room: publicRoom(room)
+        });
+        emitRoom(room, { type: "player_reconnected", playerId: player.id });
+    }
+
+    io.on("connection", socket => {
+        socket.on("create_room", (payload, callback) => createRoom(socket, payload, callback));
+        socket.on("join_room", (payload, callback) => joinRoom(socket, payload, callback));
+        socket.on("start_game", callback => startGame(socket, callback));
+        socket.on("roll_dice", callback => rollDice(socket, callback));
+        socket.on("attack", (payload, callback) => attack(socket, payload, callback));
+        socket.on("transfer_bullets", (payload, callback) =>
+            completeTransfer(socket, payload, callback)
+        );
+        socket.on("skip_transfer", callback =>
+            completeTransfer(socket, null, callback, true)
+        );
+        socket.on("next_turn", callback => nextTurn(socket, callback));
+        socket.on("restart_game", callback => restartGame(socket, callback));
+        socket.on("leave_room", callback => leaveRoom(socket, callback));
+        socket.on("reconnect_room", (payload, callback) => reconnectRoom(socket, payload, callback));
+
+        socket.on("disconnect", () => {
+            const room = rooms.get(socket.data.roomCode);
+            const player = room?.players.find(candidate =>
+                candidate.id === socket.data.playerId
+            );
+            if (!room || !player || player.socketId !== socket.id) return;
+
+            player.connected = false;
+            player.socketId = null;
+            if (room.hostPlayerId === player.id) {
+                room.hostPlayerId = room.players.find(candidate => candidate.connected)?.id || player.id;
+            }
+            if (room.phase === "playing" && isCurrentPlayer(room, player)) {
+                scheduleDisconnectedTurn(room);
+            }
+            emitRoom(room, { type: "player_disconnected", playerId: player.id });
+            scheduleIdleCleanup(room);
+        });
+    });
+
+    return { app, server, io, rooms };
+}
+
+function getLanAddresses() {
+    const addresses = [];
+    for (const entries of Object.values(os.networkInterfaces())) {
+        for (const entry of entries || []) {
+            if (entry.family === "IPv4" && !entry.internal) addresses.push(entry.address);
+        }
+    }
+    return addresses;
+}
+
+if (require.main === module) {
+    const gameServer = createGameServer();
+    const port = Number(process.env.PORT) || 3000;
+    const host = process.env.HOST || "0.0.0.0";
+    gameServer.server.listen(port, host, () => {
+        console.log(`Doodle Duel server listening at http://localhost:${port}`);
+        getLanAddresses().forEach(address => {
+            console.log(`LAN multiplayer: http://${address}:${port}`);
+        });
+    });
+}
+
+module.exports = { createGameServer };
