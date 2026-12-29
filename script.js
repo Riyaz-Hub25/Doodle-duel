@@ -106,6 +106,34 @@ const playerInfo  = document.getElementById("playerInfo");
 const playerCards = document.getElementById("playerCards");
 const msgEl       = () => document.getElementById("gameMessage");
 const autoDrawToggle = document.getElementById("autoDrawToggle");
+const gameOptionsButton = document.getElementById("gameOptionsButton");
+const gameOptionsMenu = document.getElementById("gameOptionsMenu");
+
+function setGameOptionsOpen(open, focusMenu = false) {
+    gameOptionsMenu.classList.toggle("hidden", !open);
+    gameOptionsButton.setAttribute("aria-expanded", String(open));
+    gameOptionsButton.setAttribute("aria-label", open ? "Close game options" : "Open game options");
+    if (focusMenu) autoDrawToggle.focus();
+}
+
+gameOptionsButton.addEventListener("click", () => {
+    const open = gameOptionsMenu.classList.contains("hidden");
+    setGameOptionsOpen(open, open);
+});
+
+document.addEventListener("pointerdown", event => {
+    if (gameOptionsMenu.classList.contains("hidden")
+        || !(event.target instanceof Node)
+        || gameOptionsMenu.contains(event.target)
+        || gameOptionsButton.contains(event.target)) return;
+    setGameOptionsOpen(false);
+});
+
+document.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || gameOptionsMenu.classList.contains("hidden")) return;
+    setGameOptionsOpen(false);
+    gameOptionsButton.focus();
+});
 
 function updateAutoDrawToggle() {
     autoDrawToggle.setAttribute("aria-pressed", String(autoDrawEnabled));
@@ -507,6 +535,7 @@ function restoreSavedOnlineRoom() {
 
 // ─── LOBBY → GAME ─────────────────────────────────────────────────────────────
 document.getElementById("continueBtn").addEventListener("click", () => {
+    setGameOptionsOpen(false);
     resetLocalDrawing();
     resetAutoDrawPreference();
     playerData.length = 0;
@@ -2072,6 +2101,7 @@ document.getElementById("submitPage").addEventListener("click", () => {
 // ─── LEAVE / NEXT PLAYER ─────────────────────────────────────────────────────
 document.getElementById("leaveGameBtn").addEventListener("click", async () => {
     if (!window.confirm("Leave this game? This will forfeit your position.")) return;
+    setGameOptionsOpen(false);
     if (multiplayerMode) {
         await leaveOnlineRoom();
         return;
@@ -2388,6 +2418,7 @@ function createConfetti(container) {
 
 // ─── VICTORY SCREEN ───────────────────────────────────────────────────────────
 function showWinner(winnerName) {
+    setGameOptionsOpen(false);
     gameScreen.classList.add("hidden");
 
     let vs = document.getElementById("victoryScreen");
