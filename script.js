@@ -3,9 +3,9 @@
 //
 // RULES:
 //  • Roll 1–5 → develop the matching position (1, 2, 3, 4, 5)
-//  • Stage 5 = Gun Hero (1 bullet). Rolling again on stage-5 adds +1 bullet (infinite).
-//  • To attack: player selects their own armed position, then an enemy gun position.
-//  • Only opponent positions at stage 4 or 5 can be targeted.
+//  • Stage 4 selects a weapon; stage 5 grants a bullet. Further rolls add bullets.
+//  • To attack: player selects their own armed position, then an enemy weapon position.
+//  • Only live opponent positions with a selected weapon can be targeted.
 //  • If an eliminated position had bullets → owner can transfer them to another
 //    gun-hero they own. Owner chooses via a pop-up.
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -17,6 +17,7 @@ let rollSubmitted   = false;
 let attackInFlight  = false;
 let diceRolling     = false;
 let multiplayerMode = false;
+let autoDrawEnabled = false;
 let onlineRoom      = null;
 let myPlayerId      = null;
 let onlineSocket    = null;
@@ -24,6 +25,7 @@ let socketClientPromise = null;
 let onlineSession   = null;
 let onlineRollTimer = 0;
 let onlineNeedsReconnect = false;
+let leaveRequestPending = false;
 
 // Attack mode state machine
 // null                              → not attacking
@@ -34,7 +36,65 @@ let attackMode = null;
 // Transfer state
 const playerData = [];
 const positions  = [1, 2, 3, 4, 5];
-const stages = ["Empty","Head","Body","Face","Gun Hero","Gun Hero (armed)"];
+const stages = ["Empty","Head","Body","Face","Weapon selected","Armed character"];
+const DRAWING_STAGE_LABELS = [
+    "Empty",
+    "Head + face",
+    "Head + face + body",
+    "Character complete",
+    "Weapon selected",
+    "Armed character"
+];
+const LOCAL_DRAW_STEPS = [
+    { key: "head_face", label: "head and face", parts: ["head", "face"] },
+    { key: "body", label: "body", parts: ["body"] },
+    { key: "arms_legs", label: "arms and legs", parts: ["arms", "legs"] }
+];
+const DRAWING_PART_REGIONS = {
+    head: [{ left: 0.2, top: 0.04, right: 0.8, bottom: 0.4 }],
+    face: [{ left: 0.3, top: 0.14, right: 0.7, bottom: 0.36 }],
+    body: [{ left: 0.34, top: 0.38, right: 0.66, bottom: 0.72 }],
+    arms: [
+        { left: 0.12, top: 0.39, right: 0.42, bottom: 0.72 },
+        { left: 0.58, top: 0.39, right: 0.88, bottom: 0.72 },
+        { left: 0.42, top: 0.39, right: 0.58, bottom: 0.52 }
+    ],
+    legs: [{ left: 0.29, top: 0.72, right: 0.71, bottom: 0.98 }]
+};
+const LOCAL_BUILT_IN_DRAWINGS = {
+    head: [[
+        { x: 0.5, y: 0.06 }, { x: 0.34, y: 0.09 }, { x: 0.24, y: 0.2 },
+        { x: 0.25, y: 0.31 }, { x: 0.38, y: 0.38 }, { x: 0.62, y: 0.38 },
+        { x: 0.75, y: 0.31 }, { x: 0.76, y: 0.2 }, { x: 0.66, y: 0.09 },
+        { x: 0.5, y: 0.06 }
+    ]],
+    face: [
+        [{ x: 0.4, y: 0.2 }, { x: 0.44, y: 0.2 }],
+        [{ x: 0.56, y: 0.2 }, { x: 0.6, y: 0.2 }],
+        [{ x: 0.4, y: 0.29 }, { x: 0.5, y: 0.32 }, { x: 0.6, y: 0.29 }]
+    ],
+    body: [[{ x: 0.5, y: 0.42 }, { x: 0.5, y: 0.71 }]],
+    arms: [
+        [{ x: 0.5, y: 0.46 }, { x: 0.32, y: 0.54 }, { x: 0.16, y: 0.64 }],
+        [{ x: 0.5, y: 0.46 }, { x: 0.68, y: 0.54 }, { x: 0.84, y: 0.64 }]
+    ],
+    legs: [
+        [{ x: 0.5, y: 0.74 }, { x: 0.38, y: 0.96 }],
+        [{ x: 0.5, y: 0.74 }, { x: 0.62, y: 0.96 }]
+    ]
+};
+const MAX_LOCAL_DRAWING_STROKES = 128;
+const MAX_LOCAL_DRAWING_POINTS = 5000;
+let localPendingDraw = null;
+let localDrawInterval = 0;
+let onlineDrawingDraft = null;
+let onlineWeaponSubmissionPosition = null;
+const WEAPON_OPTIONS = [
+    { value: "gun", label: "Gun", icon: "🔫" },
+    { value: "knife", label: "Knife", icon: "🔪" },
+    { value: "driller", label: "Driller", icon: "🛠️" },
+    { value: "saw", label: "Saw", icon: "🪚" }
+];
 
 // ─── DOM ──────────────────────────────────────────────────────────────────────
 const homeScreen  = document.getElementById("homeScreen");
@@ -45,6 +105,31 @@ const roomScreen = document.getElementById("roomScreen");
 const playerInfo  = document.getElementById("playerInfo");
 const playerCards = document.getElementById("playerCards");
 const msgEl       = () => document.getElementById("gameMessage");
+const autoDrawToggle = document.getElementById("autoDrawToggle");
+
+function updateAutoDrawToggle() {
+    autoDrawToggle.setAttribute("aria-pressed", String(autoDrawEnabled));
+    autoDrawToggle.textContent = `AUTO DRAW: ${autoDrawEnabled ? "ON" : "OFF"}`;
+}
+
+function resetAutoDrawPreference() {
+    autoDrawEnabled = false;
+    updateAutoDrawToggle();
+}
+
+autoDrawToggle.addEventListener("click", () => {
+    autoDrawEnabled = !autoDrawEnabled;
+    updateAutoDrawToggle();
+    if (!autoDrawEnabled) return;
+
+    const pending = activeDrawingDraft();
+    if (pending && !pending.submitting) {
+        completeDrawingEditor(pending, "auto");
+        return;
+    }
+    setMsg("Auto Draw is on. Drawing steps will complete automatically.");
+});
+updateAutoDrawToggle();
 
 // ─── HOME — PLAYER COUNT ──────────────────────────────────────────────────────
 document.querySelectorAll(".player-btn").forEach(btn => {
@@ -282,9 +367,11 @@ function clearSavedOnlineSession() {
 }
 
 function activateOnlineRoom(result, token) {
+    resetAutoDrawPreference();
     multiplayerMode = true;
     onlineRoom = result.room;
     myPlayerId = result.playerId;
+    onlineDrawingDraft = null;
     onlineSession = { roomCode: result.roomCode, token };
     const saved = persistOnlineSession(onlineSession);
     handleOnlineRoomState({ room: result.room, event: null });
@@ -329,6 +416,8 @@ function renderOnlineRoom(room) {
 }
 
 async function leaveOnlineRoom() {
+    if (leaveRequestPending) return;
+    leaveRequestPending = true;
     try {
         const result = await emitOnline("leave_room");
         if (!result.ok) throw new Error(result.error);
@@ -337,6 +426,8 @@ async function leaveOnlineRoom() {
         onlineSession = null;
         myPlayerId = null;
         multiplayerMode = false;
+        resetAutoDrawPreference();
+        onlineDrawingDraft = null;
         attackMode = null;
         roomScreen.classList.add("hidden");
         gameScreen.classList.add("hidden");
@@ -345,7 +436,12 @@ async function leaveOnlineRoom() {
         onlineScreen.classList.remove("hidden");
         setOnlineMessage("You left the room.");
     } catch (error) {
-        document.getElementById("roomStatus").textContent = error.message;
+        const status = gameScreen.classList.contains("hidden")
+            ? document.getElementById("roomStatus")
+            : msgEl();
+        status.textContent = error.message;
+    } finally {
+        leaveRequestPending = false;
     }
 }
 
@@ -359,6 +455,7 @@ async function resumeOnlineRoom() {
             multiplayerMode = false;
             onlineRoom = null;
             myPlayerId = null;
+            onlineDrawingDraft = null;
             homeScreen.classList.add("hidden");
             onlineScreen.classList.remove("hidden");
             setOnlineMessage(`${result.error} Create a new room or join another one.`);
@@ -410,6 +507,8 @@ function restoreSavedOnlineRoom() {
 
 // ─── LOBBY → GAME ─────────────────────────────────────────────────────────────
 document.getElementById("continueBtn").addEventListener("click", () => {
+    resetLocalDrawing();
+    resetAutoDrawPreference();
     playerData.length = 0;
     document.querySelectorAll(".player-name").forEach((inp, i) => {
         playerData.push({
@@ -419,7 +518,8 @@ document.getElementById("continueBtn").addEventListener("click", () => {
             ammo:       { 1:0, 2:0, 3:0, 4:0, 5:0 },
             miss:       { 1:0, 2:0, 3:0, 4:0, 5:0 },
             drawings:   { 1:{}, 2:{}, 3:{}, 4:{}, 5:{} },
-            weapons:    { 1:"gun", 2:"gun", 3:"gun", 4:"gun", 5:"gun" }
+            weapons:    { 1:"gun", 2:"gun", 3:"gun", 4:"gun", 5:"gun" },
+            weaponSelected: { 1:false, 2:false, 3:false, 4:false, 5:false }
         });
     });
     currentPlayer   = 0;
@@ -457,7 +557,7 @@ function startTurn() {
     const p = playerData[currentPlayer];
     document.getElementById("turnTitle").textContent = p.name.toUpperCase() + "'S TURN";
     setMsg(hasAmmo(p)
-        ? "🔫 You have armed Gun Heroes! Click ⚔ ATTACK to pick your shooter, or roll the die."
+        ? "🔫 You have armed positions! Click ⚔ ATTACK to pick your shooter, or roll the die."
         : "🎲 Roll the die to develop a character.");
 
     renderBoard();
@@ -465,6 +565,18 @@ function startTurn() {
 
 function hasAmmo(p) {
     return positions.some(n => p.ammo[n] > 0 && !p.eliminated[n]);
+}
+
+function isWeaponSelected(player, position) {
+    return player?.weaponSelected?.[position] === true;
+}
+
+function pendingWeaponPosition(player) {
+    return positions.find(position =>
+        player?.positions[position] === 4
+        && !player.eliminated[position]
+        && !isWeaponSelected(player, position)
+    ) || null;
 }
 
 function isEliminated(p) {
@@ -481,8 +593,10 @@ function updateAttackBtn() {
     const onlineTurn = !multiplayerMode
         || onlineRoom?.players[onlineRoom.currentPlayer]?.id === myPlayerId;
     const transferWaiting = multiplayerMode && Boolean(onlineRoom?.pendingTransfer);
+    const drawingWaiting = multiplayerMode && Boolean(onlineRoom?.pendingDraw);
     const canAttack = p && hasAmmo(p) && onlineTurn && !transferWaiting
-        && !attackInFlight && !diceRolling;
+        && !drawingWaiting && pendingWeaponPosition(p) === null
+        && !attackInFlight && !diceRolling && !localPendingDraw;
 
     if (!btn) {
         btn = document.createElement("button");
@@ -510,6 +624,8 @@ function updateAttackBtn() {
 
 function toggleAttackMode() {
     if (diceRolling || attackInFlight
+        || localPendingDraw
+        || (multiplayerMode && onlineRoom?.pendingDraw)
         || !document.getElementById("transferOverlay").classList.contains("hidden")) {
         return;
     }
@@ -535,14 +651,626 @@ function updateAttackBanner() {
     }
 
     banner.textContent = attackMode.phase === "selectTarget"
-        ? "STEP 2  ·  Choose an enemy gun hero"
+        ? "STEP 2  ·  Choose an enemy weapon position"
         : "STEP 1  ·  Choose one of your armed heroes";
     banner.classList.remove("hidden");
+}
+
+function clearLocalDrawingTimer() {
+    if (localDrawInterval) window.clearInterval(localDrawInterval);
+    localDrawInterval = 0;
+}
+
+function resetLocalDrawing() {
+    clearLocalDrawingTimer();
+    localPendingDraw = null;
+}
+
+function createDrawingDraft(playerIndex, position, stage, mode) {
+    const step = LOCAL_DRAW_STEPS[stage];
+    if (!step) return null;
+    return {
+        mode,
+        playerIndex,
+        position,
+        stage,
+        step,
+        activePart: step.parts[0],
+        parts: Object.fromEntries(step.parts.map(part => [part, []])),
+        history: [],
+        activeStroke: null,
+        activePointerId: null,
+        submitting: false,
+        deadline: mode === "local" ? Date.now() + 45000 : null
+    };
+}
+
+function reconcileOnlineDrawing(room) {
+    const pending = room?.phase === "playing" ? room.pendingDraw : null;
+    if (!pending || pending.playerId !== myPlayerId) {
+        onlineDrawingDraft = null;
+        return;
+    }
+
+    const stage = LOCAL_DRAW_STEPS.findIndex(step => step.key === pending.step);
+    const playerIndex = room.players.findIndex(player => player.id === pending.playerId);
+    if (stage < 0 || playerIndex < 0) {
+        onlineDrawingDraft = null;
+        return;
+    }
+
+    if (onlineDrawingDraft?.playerId === pending.playerId
+        && onlineDrawingDraft.position === pending.position
+        && onlineDrawingDraft.step.key === pending.step) {
+        onlineDrawingDraft.playerIndex = playerIndex;
+        return;
+    }
+
+    onlineDrawingDraft = createDrawingDraft(playerIndex, pending.position, stage, "online");
+    if (onlineDrawingDraft) {
+        onlineDrawingDraft.playerId = pending.playerId;
+        if (autoDrawEnabled) completeDrawingEditor(onlineDrawingDraft, "auto");
+    }
+}
+
+function activeDrawingDraft() {
+    return multiplayerMode ? onlineDrawingDraft : localPendingDraw;
+}
+
+function cloneLocalDrawingParts(parts) {
+    return Object.fromEntries(Object.entries(parts).map(([part, strokes]) => [
+        part,
+        strokes.map(stroke => stroke.map(point => ({ x: point.x, y: point.y })))
+    ]));
+}
+
+function drawingPartsToCommit(pending, completionType) {
+    if (completionType === "manual") {
+        return Object.fromEntries(Object.entries(pending.parts).map(([part, strokes]) => [
+            part,
+            strokes.filter(stroke => stroke.length)
+        ]).filter(([, strokes]) => strokes.length));
+    }
+    return Object.fromEntries(pending.step.parts.map(part => [
+        part,
+        cloneLocalDrawingParts({ [part]: LOCAL_BUILT_IN_DRAWINGS[part] })[part]
+    ]));
+}
+
+function isDrawingPointInRegion(part, point) {
+    return DRAWING_PART_REGIONS[part]?.some(region =>
+        point.x >= region.left && point.x <= region.right
+        && point.y >= region.top && point.y <= region.bottom
+    ) === true;
+}
+
+function isDrawingStrokeInRegion(part, stroke) {
+    if (!Array.isArray(stroke) || !stroke.length
+        || !stroke.every(point => isDrawingPointInRegion(part, point))) {
+        return false;
+    }
+    for (let index = 1; index < stroke.length; index++) {
+        const start = stroke[index - 1];
+        const end = stroke[index];
+        const distance = Math.max(Math.abs(end.x - start.x), Math.abs(end.y - start.y));
+        const samples = Math.ceil(distance / 0.02);
+        for (let sample = 1; sample < samples; sample++) {
+            const progress = sample / samples;
+            const point = {
+                x: start.x + (end.x - start.x) * progress,
+                y: start.y + (end.y - start.y) * progress
+            };
+            if (!isDrawingPointInRegion(part, point)) return false;
+        }
+    }
+    return true;
+}
+
+function drawingPartsAreInRegions(parts) {
+    return Object.entries(parts).every(([part, strokes]) =>
+        strokes.every(stroke => isDrawingStrokeInRegion(part, stroke))
+    );
+}
+
+function localDrawingPointCount(parts) {
+    return Object.values(parts).reduce((total, strokes) =>
+        total + strokes.reduce((partTotal, stroke) => partTotal + stroke.length, 0), 0
+    );
+}
+
+function drawPointStrokes(canvas, parts, placeholder = "") {
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.lineWidth = Math.max(2, canvas.width / 90);
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    const colors = {
+        head: "#f6d89b",
+        face: "#f3f6ff",
+        body: "#8eeaff",
+        arms: "#a8f078",
+        legs: "#a8f078"
+    };
+    const hasPoints = drawStrokesOnCanvas(ctx, parts, colors);
+
+    if (!hasPoints && placeholder) {
+        ctx.fillStyle = "#64708e";
+        ctx.font = `${Math.max(15, canvas.width / 28)}px sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(placeholder, canvas.width / 2, canvas.height / 2);
+    }
+    return hasPoints;
+}
+
+function drawStrokesOnCanvas(ctx, parts, colors, opacity = 1) {
+    let hasPoints = false;
+    ctx.save();
+    ctx.globalAlpha *= opacity;
+    for (const [part, strokes] of Object.entries(parts || {})) {
+        if (!Array.isArray(strokes)) continue;
+        ctx.strokeStyle = colors[part] || "#f3f6ff";
+        for (const stroke of strokes) {
+            if (!Array.isArray(stroke) || !stroke.length) continue;
+            ctx.beginPath();
+            stroke.forEach((point, index) => {
+                const x = Math.max(0, Math.min(1, point.x)) * ctx.canvas.width;
+                const y = Math.max(0, Math.min(1, point.y)) * ctx.canvas.height;
+                if (index === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            });
+            if (stroke.length === 1) {
+                const point = stroke[0];
+                ctx.moveTo(point.x * ctx.canvas.width + 0.5, point.y * ctx.canvas.height);
+                ctx.lineTo(point.x * ctx.canvas.width + 1, point.y * ctx.canvas.height);
+            }
+            ctx.stroke();
+            hasPoints = true;
+        }
+    }
+    ctx.restore();
+    return hasPoints;
+}
+
+function drawDrawingEditorCanvas(canvas, pending, savedParts) {
+    const ctx = canvas.getContext("2d");
+    const colors = {
+        head: "#f6d89b",
+        face: "#f3f6ff",
+        body: "#8eeaff",
+        arms: "#a8f078",
+        legs: "#a8f078"
+    };
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.lineWidth = Math.max(2, canvas.width / 90);
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.fillStyle = "rgba(20, 31, 55, 0.18)";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    const activeRegions = DRAWING_PART_REGIONS[pending.activePart];
+    for (const region of activeRegions) {
+        const x = region.left * canvas.width;
+        const y = region.top * canvas.height;
+        const width = (region.right - region.left) * canvas.width;
+        const height = (region.bottom - region.top) * canvas.height;
+        ctx.fillStyle = "rgba(53, 221, 242, 0.13)";
+        ctx.fillRect(x, y, width, height);
+    }
+
+    drawStrokesOnCanvas(ctx, LOCAL_BUILT_IN_DRAWINGS, colors, 0.3);
+    drawStrokesOnCanvas(ctx, savedParts, colors, 0.95);
+    drawStrokesOnCanvas(ctx, pending.parts, colors);
+
+    ctx.strokeStyle = "#168da0";
+    ctx.lineWidth = Math.max(1, canvas.width / 300);
+    ctx.setLineDash([canvas.width / 40, canvas.width / 60]);
+    for (const region of activeRegions) {
+        ctx.strokeRect(
+            region.left * canvas.width,
+            region.top * canvas.height,
+            (region.right - region.left) * canvas.width,
+            (region.bottom - region.top) * canvas.height
+        );
+    }
+    ctx.setLineDash([]);
+}
+
+function beginLocalDrawing(playerIndex, position, stage) {
+    resetLocalDrawing();
+    localPendingDraw = createDrawingDraft(playerIndex, position, stage, "local");
+    if (!localPendingDraw) return;
+    const step = localPendingDraw.step;
+    const pending = localPendingDraw;
+    if (autoDrawEnabled) {
+        completeLocalDrawing("auto");
+        return;
+    }
+    setMsg(`Draw ${step.label} for Position ${position}. You have 45 seconds.`);
+    renderBoard();
+    updateAttackBtn();
+    scrollLocalPositionIntoView(position);
+
+    const canvas = document.getElementById("drawingEditorCanvas");
+    if (canvas) canvas.focus({ preventScroll: true });
+    localDrawInterval = window.setInterval(() => {
+        if (localPendingDraw !== pending) {
+            clearLocalDrawingTimer();
+            return;
+        }
+        const remaining = Math.max(0, Math.ceil((pending.deadline - Date.now()) / 1000));
+        const countdown = document.getElementById("drawingEditorCountdown");
+        if (countdown) countdown.textContent = `${remaining}s remaining`;
+        if (remaining === 0) completeLocalDrawing("timeout");
+    }, 1000);
+}
+
+function completeLocalDrawing(completionType = "manual") {
+    const pending = localPendingDraw;
+    if (!pending) return;
+    const player = playerData[pending.playerIndex];
+    if (!player || currentPlayer !== pending.playerIndex
+        || player.eliminated[pending.position]
+        || player.positions[pending.position] !== pending.stage) {
+        resetLocalDrawing();
+        renderBoard();
+        return;
+    }
+
+    const parts = drawingPartsToCommit(pending, completionType);
+    if (!Object.keys(parts).length) return;
+    if (!drawingPartsAreInRegions(parts)) {
+        setMsg("Keep each stroke inside the highlighted drawing area.");
+        return;
+    }
+
+    player.drawings[pending.position] = {
+        ...player.drawings[pending.position],
+        ...cloneLocalDrawingParts(parts)
+    };
+    player.positions[pending.position]++;
+    resetLocalDrawing();
+
+    const message = completionType === "timeout"
+        ? `Position ${pending.position}: drawing completed automatically after the timer.`
+        : completionType === "auto"
+            ? `Position ${pending.position}: Auto Draw completed ${pending.step.label}.`
+            : `Position ${pending.position}: drawing saved.`;
+    setMsg(message);
+    document.getElementById("nextTurn").classList.remove("hidden");
+    document.getElementById("nextTurn").disabled = false;
+    renderBoard();
+    scrollLocalPositionIntoView(pending.position);
+    updateAttackBtn();
+}
+
+async function submitOnlineDrawing(pending, completionType) {
+    const serverPending = onlineRoom?.pendingDraw;
+    if (!multiplayerMode || onlineDrawingDraft !== pending
+        || !serverPending || serverPending.playerId !== myPlayerId
+        || serverPending.position !== pending.position
+        || serverPending.step !== pending.step.key
+        || onlineRoom.players[onlineRoom.currentPlayer]?.id !== myPlayerId) {
+        setMsg("This drawing is no longer pending on the server.");
+        return;
+    }
+    if (pending.submitting) return;
+
+    const parts = drawingPartsToCommit(pending, completionType);
+    if (!Object.keys(parts).length) return;
+    if (!drawingPartsAreInRegions(parts)) {
+        setMsg("Keep each stroke inside the highlighted drawing area.");
+        return;
+    }
+    pending.submitting = true;
+    renderBoard();
+    setMsg("Sending the drawing to the server...");
+    updateAttackBtn();
+
+    try {
+        const result = await emitOnline("submit_drawing", {
+            position: pending.position,
+            parts
+        });
+        if (!result.ok) throw new Error(result.error);
+        if (onlineDrawingDraft === pending) {
+            setMsg("Drawing sent. Waiting for server confirmation.");
+        }
+    } catch (error) {
+        if (onlineDrawingDraft === pending) {
+            pending.submitting = false;
+            renderBoard();
+            updateAttackBtn();
+            setMsg(error.message);
+        }
+    }
+}
+
+function completeDrawingEditor(pending, completionType) {
+    if (pending.mode === "online") {
+        return submitOnlineDrawing(pending, completionType);
+    }
+    if (pending === localPendingDraw) completeLocalDrawing(completionType);
+}
+
+function renderDrawingEditor(slot) {
+    const pending = activeDrawingDraft();
+    if (!pending) return;
+    slot.classList.add("drawing-active");
+
+    const editor = document.createElement("div");
+    editor.className = "drawing-editor";
+
+    const heading = document.createElement("div");
+    heading.className = "drawing-editor-heading";
+    const title = document.createElement("strong");
+    title.textContent = `DRAW ${pending.step.label.toUpperCase()}`;
+    const countdown = document.createElement("output");
+    countdown.id = "drawingEditorCountdown";
+    countdown.setAttribute("aria-live", "off");
+    countdown.textContent = pending.mode === "online"
+        ? "Server-managed 45-second timer"
+        : `${Math.max(0, Math.ceil((pending.deadline - Date.now()) / 1000))}s remaining`;
+    heading.append(title, countdown);
+    editor.appendChild(heading);
+
+    if (pending.step.parts.length > 1) {
+        const partPicker = document.createElement("div");
+        partPicker.className = "drawing-part-picker";
+        for (const part of pending.step.parts) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "drawing-part-btn";
+            button.textContent = part.toUpperCase();
+            button.setAttribute("aria-pressed", String(pending.activePart === part));
+            button.disabled = pending.submitting;
+            button.addEventListener("click", () => {
+                if (pending.submitting) return;
+                pending.activePart = part;
+                partPicker.querySelectorAll("button").forEach(candidate => {
+                    candidate.setAttribute("aria-pressed", String(candidate === button));
+                });
+                canvas.setAttribute(
+                    "aria-label",
+                    `Drawing area for ${part}; draw only inside the highlighted region`
+                );
+                redraw();
+                canvas.focus();
+            });
+            partPicker.appendChild(button);
+        }
+        editor.appendChild(partPicker);
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.id = "drawingEditorCanvas";
+    canvas.className = "drawing-editor-canvas";
+    canvas.width = 600;
+    canvas.height = 450;
+    canvas.tabIndex = 0;
+    canvas.setAttribute(
+        "aria-label",
+        `Drawing area for ${pending.activePart}; draw only inside the highlighted region`
+    );
+    canvas.setAttribute("aria-describedby", "localDrawingInstructions");
+    editor.appendChild(canvas);
+    const instructions = document.createElement("span");
+    instructions.id = "localDrawingInstructions";
+    instructions.className = "visually-hidden";
+    instructions.textContent =
+        "The full character is visible for reference. Draw only inside the highlighted area.";
+    editor.appendChild(instructions);
+    const regionHint = document.createElement("p");
+    regionHint.className = "drawing-region-hint";
+    regionHint.id = "drawingRegionHint";
+    regionHint.textContent = "Full figure stays visible; draw only inside the highlight.";
+    editor.appendChild(regionHint);
+    canvas.setAttribute("aria-describedby", "localDrawingInstructions drawingRegionHint");
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "drawing-toolbar";
+    const undoButton = document.createElement("button");
+    undoButton.type = "button";
+    undoButton.className = "drawing-action-btn secondary-btn";
+    undoButton.textContent = "UNDO";
+    undoButton.setAttribute("aria-label", "Undo the last stroke");
+    const clearButton = document.createElement("button");
+    clearButton.type = "button";
+    clearButton.className = "drawing-action-btn secondary-btn";
+    clearButton.textContent = "CLEAR";
+    clearButton.setAttribute("aria-label", "Clear this drawing step");
+    const autoButton = document.createElement("button");
+    autoButton.type = "button";
+    autoButton.className = "drawing-action-btn secondary-btn";
+    autoButton.textContent = "AUTO DRAW";
+    const doneButton = document.createElement("button");
+    doneButton.type = "button";
+    doneButton.className = "drawing-action-btn drawing-done-btn";
+    doneButton.textContent = "DONE";
+    toolbar.append(undoButton, clearButton, autoButton, doneButton);
+    editor.appendChild(toolbar);
+    slot.appendChild(editor);
+
+    function redraw() {
+        const savedParts = playerData[pending.playerIndex]?.drawings[pending.position] || {};
+        drawDrawingEditorCanvas(canvas, pending, savedParts);
+        undoButton.disabled = pending.submitting || pending.history.length === 0;
+        clearButton.disabled = pending.submitting || pending.history.length === 0;
+        autoButton.disabled = pending.submitting;
+        doneButton.disabled = pending.submitting || localDrawingPointCount(pending.parts) === 0;
+        if (pending.submitting) doneButton.textContent = "SENDING...";
+    }
+
+    function pointFromEvent(event) {
+        const bounds = canvas.getBoundingClientRect();
+        if (!bounds.width || !bounds.height) return null;
+        return {
+            x: Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)),
+            y: Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height))
+        };
+    }
+
+    function finishStroke(event) {
+        if (event.pointerId !== pending.activePointerId) return;
+        pending.activeStroke = null;
+        pending.activePointerId = null;
+    }
+
+    function addPoint(event) {
+        if (!pending.activeStroke || event.pointerId !== pending.activePointerId) return;
+        if (localDrawingPointCount(pending.parts) >= MAX_LOCAL_DRAWING_POINTS) {
+            setMsg("Drawing limit reached. Undo or clear strokes to continue.");
+            return;
+        }
+        const point = pointFromEvent(event);
+        if (!point) return;
+        if (!isDrawingPointInRegion(pending.activePart, point)) {
+            setMsg("Draw inside the highlighted area only.");
+            finishStroke(event);
+            return;
+        }
+        const previous = pending.activeStroke[pending.activeStroke.length - 1];
+        if (previous && !isDrawingStrokeInRegion(pending.activePart, [previous, point])) {
+            setMsg("Keep each stroke inside the highlighted area.");
+            finishStroke(event);
+            return;
+        }
+        if (!previous || previous.x !== point.x || previous.y !== point.y) {
+            pending.activeStroke.push(point);
+            redraw();
+        }
+    }
+
+    canvas.addEventListener("pointerdown", event => {
+        if (activeDrawingDraft() !== pending || pending.submitting
+            || (event.pointerType === "mouse" && event.button !== 0)
+            || pending.history.length >= MAX_LOCAL_DRAWING_STROKES) {
+            if (pending.history.length >= MAX_LOCAL_DRAWING_STROKES) {
+                setMsg("Drawing stroke limit reached. Undo or clear strokes to continue.");
+            }
+            return;
+        }
+        const point = pointFromEvent(event);
+        if (!point || !isDrawingPointInRegion(pending.activePart, point)) {
+            setMsg("Draw inside the highlighted area only.");
+            return;
+        }
+        event.preventDefault();
+        pending.activeStroke = [];
+        pending.activePointerId = event.pointerId;
+        pending.parts[pending.activePart].push(pending.activeStroke);
+        pending.history.push({ part: pending.activePart, stroke: pending.activeStroke });
+        canvas.setPointerCapture(event.pointerId);
+        addPoint(event);
+    });
+    canvas.addEventListener("pointermove", addPoint);
+    canvas.addEventListener("pointerup", finishStroke);
+    canvas.addEventListener("pointercancel", finishStroke);
+
+    undoButton.addEventListener("click", () => {
+        if (pending.submitting) return;
+        const last = pending.history.pop();
+        if (!last) return;
+        const index = pending.parts[last.part].lastIndexOf(last.stroke);
+        if (index >= 0) pending.parts[last.part].splice(index, 1);
+        redraw();
+        canvas.focus();
+    });
+    clearButton.addEventListener("click", () => {
+        if (pending.submitting) return;
+        pending.parts = Object.fromEntries(pending.step.parts.map(part => [part, []]));
+        pending.history.length = 0;
+        pending.activeStroke = null;
+        pending.activePointerId = null;
+        redraw();
+        canvas.focus();
+    });
+    autoButton.addEventListener("click", () => completeDrawingEditor(pending, "auto"));
+    doneButton.addEventListener("click", () => completeDrawingEditor(pending, "manual"));
+    redraw();
+}
+
+function scrollLocalPositionIntoView(position) {
+    const currentPlayerBoard = document.querySelector(".board-player.current");
+    const slot = currentPlayerBoard?.querySelector(`.slot[data-pos="${position}"]`);
+    slot?.scrollIntoView({ block: "nearest", inline: "center", behavior: "smooth" });
+}
+
+function renderWeaponPicker(slot, position) {
+    const picker = document.createElement("div");
+    picker.className = "weapon-picker";
+
+    const heading = document.createElement("strong");
+    heading.className = "weapon-picker-title";
+    heading.textContent = "CHOOSE A WEAPON";
+    picker.appendChild(heading);
+
+    const options = document.createElement("div");
+    options.className = "weapon-picker-options";
+    WEAPON_OPTIONS.forEach(weapon => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "weapon-choice";
+        button.textContent = weapon.label;
+        button.setAttribute("aria-label", `${weapon.label} for Position ${position}`);
+        button.disabled = multiplayerMode && onlineWeaponSubmissionPosition !== null;
+        button.addEventListener("click", () => {
+            if (multiplayerMode) submitOnlineWeapon(position, weapon.value);
+            else chooseLocalWeapon(position, weapon.value);
+        });
+        options.appendChild(button);
+    });
+    picker.appendChild(options);
+    slot.appendChild(picker);
+}
+
+function chooseLocalWeapon(position, weapon) {
+    const player = playerData[currentPlayer];
+    if (multiplayerMode || !player || player.positions[position] !== 4
+        || player.eliminated[position] || isWeaponSelected(player, position)
+        || !WEAPON_OPTIONS.some(option => option.value === weapon)) {
+        return;
+    }
+
+    player.weapons[position] = weapon;
+    player.weaponSelected[position] = true;
+    setMsg(`Position ${position}: ${WEAPON_OPTIONS.find(option => option.value === weapon).label} selected.`);
+    const nextButton = document.getElementById("nextTurn");
+    const hasPendingWeapon = pendingWeaponPosition(player) !== null;
+    nextButton.classList.toggle("hidden", hasPendingWeapon);
+    nextButton.disabled = hasPendingWeapon;
+    renderBoard();
+    updateAttackBtn();
+}
+
+async function submitOnlineWeapon(position, weapon) {
+    const current = onlineRoom?.players[onlineRoom.currentPlayer];
+    const player = playerData[currentPlayer];
+    if (!multiplayerMode || !onlineRoom || current?.id !== myPlayerId
+        || !onlineRoom.hasRolled || !player
+        || pendingWeaponPosition(player) !== position
+        || onlineWeaponSubmissionPosition !== null) {
+        return;
+    }
+
+    onlineWeaponSubmissionPosition = position;
+    renderBoard();
+    updateAttackBtn();
+    try {
+        const result = await emitOnline("set_weapon", { position, weapon });
+        if (!result.ok) throw new Error(result.error);
+    } catch (error) {
+        onlineWeaponSubmissionPosition = null;
+        if (onlineRoom) renderOnlineGame(onlineRoom);
+        setMsg(error.message);
+    }
 }
 
 // ─── BOARD RENDERING ──────────────────────────────────────────────────────────
 function renderBoard() {
     const board = document.getElementById("gameBoard");
+    const drawingDraft = activeDrawingDraft();
     board.innerHTML = "";
 
     playerData.forEach((player, pIdx) => {
@@ -569,9 +1297,18 @@ function renderBoard() {
             const stage   = player.positions[num];
             const isElim  = player.eliminated[num];
             const ammo    = player.ammo[num];
-            const isGun   = stage >= 4 && !isElim;   // stage 4 = gun, stage 5 = gun+armed
+            const weaponSelected = isWeaponSelected(player, num);
+            const selectedWeapon = weaponSelected
+                ? WEAPON_OPTIONS.find(option => option.value === player.weapons[num])
+                : null;
+            const isWeaponPending = stage === 4 && !isElim && !weaponSelected;
+            const isGun   = stage >= 4 && !isElim && weaponSelected;
             const isArmed = isGun && ammo > 0;
             const isTargetable = isGun;
+            const isActiveDrawingSlot = drawingDraft?.playerIndex === pIdx
+                && drawingDraft.position === num;
+            const canChooseWeapon = isActive && isWeaponPending
+                && (!multiplayerMode || (player.id === myPlayerId && onlineRoom?.hasRolled));
 
             const slot = document.createElement("div");
             slot.className = "slot"
@@ -581,7 +1318,7 @@ function renderBoard() {
 
             let slotAction = null;
             let isSelectedShooter = false;
-            if (!attackInFlight && attackMode) {
+            if (!attackInFlight && !drawingDraft && attackMode) {
                 if (attackMode.phase === "selectShooter" && isActive && isArmed) {
                     slotAction = {
                         cue: "SELECT SHOOTER",
@@ -618,42 +1355,80 @@ function renderBoard() {
             }
             slot.appendChild(pips);
 
-            const cv = document.createElement("canvas");
-            cv.width  = 160;
-            cv.height = 120;
-            cv.className = "character-canvas";
-            slot.appendChild(cv);
-            drawCharacter(cv, isElim ? -1 : stage, ammo);
+            if (isActiveDrawingSlot) {
+                renderDrawingEditor(slot);
+            } else {
+                const cv = document.createElement("canvas");
+                cv.width  = 160;
+                cv.height = 120;
+                cv.className = "character-canvas";
+                slot.appendChild(cv);
+                const hasSavedDrawing = !isElim
+                    && drawPointStrokes(cv, player.drawings[num] || {});
+                if (!hasSavedDrawing) {
+                    drawCharacter(cv, isElim ? -1 : stage, ammo, null);
+                }
+                if (!isElim && selectedWeapon) {
+                    drawHeldWeapon(cv, selectedWeapon.value, hasSavedDrawing);
+                }
+            }
 
             const info = document.createElement("p");
             if (isElim) {
                 info.textContent = "✕ ELIMINATED";
                 info.style.color = "#c00";
-            } else if (isArmed) {
-                info.className = "ammo-status";
-                const charges = document.createElement("span");
-                charges.className = "ammo-charges";
-                charges.setAttribute("aria-hidden", "true");
-                for (let charge = 0; charge < Math.min(ammo, 3); charge++) {
-                    const icon = document.createElement("span");
-                    icon.textContent = "⚡";
-                    charges.appendChild(icon);
+            } else if (isWeaponPending) {
+                info.textContent = "WEAPON SELECTION PENDING";
+            } else if (isGun && selectedWeapon) {
+                info.className = "weapon-status" + (isArmed ? " ammo-status" : "");
+                const badge = document.createElement("span");
+                badge.className = "weapon-name-badge";
+                badge.setAttribute(
+                    "aria-label",
+                    `${selectedWeapon.label} selected for Position ${num}`
+                );
+                const icon = document.createElement("span");
+                icon.className = "weapon-icon";
+                icon.setAttribute("aria-hidden", "true");
+                icon.textContent = selectedWeapon.icon;
+                const name = document.createElement("span");
+                name.textContent = selectedWeapon.label.toUpperCase();
+                badge.append(icon, name);
+                info.appendChild(badge);
+
+                if (isArmed) {
+                    const charges = document.createElement("span");
+                    charges.className = "ammo-charges";
+                    charges.setAttribute("aria-hidden", "true");
+                    for (let charge = 0; charge < Math.min(ammo, 3); charge++) {
+                        const chargeIcon = document.createElement("span");
+                        chargeIcon.textContent = "⚡";
+                        charges.appendChild(chargeIcon);
+                    }
+                    const count = document.createElement("span");
+                    count.className = "ammo-count";
+                    count.textContent = `×${ammo}`;
+                    const accessibleStatus = document.createElement("span");
+                    accessibleStatus.className = "visually-hidden";
+                    accessibleStatus.textContent =
+                        `${selectedWeapon.label} selected; armed with ${ammo} bullet${ammo === 1 ? "" : "s"}`;
+                    info.append(charges, count, accessibleStatus);
+                } else {
+                    const noAmmo = document.createElement("span");
+                    noAmmo.className = "weapon-no-ammo";
+                    noAmmo.textContent = "NO AMMO";
+                    info.appendChild(noAmmo);
                 }
-                const count = document.createElement("span");
-                count.className = "ammo-count";
-                count.textContent = `×${ammo}`;
-                const accessibleStatus = document.createElement("span");
-                accessibleStatus.className = "visually-hidden";
-                accessibleStatus.textContent = `Armed with ${ammo} bullet${ammo === 1 ? "" : "s"}`;
-                info.append(charges, count, accessibleStatus);
-            } else if (isGun) {
-                info.textContent = "🔫 Gun (no ammo)";
             } else {
-                info.textContent = stages[stage];
+                info.textContent = isActiveDrawingSlot
+                    ? `DRAWING · ${drawingDraft.step.label}`
+                    : DRAWING_STAGE_LABELS[stage] || stages[stage];
             }
             slot.appendChild(info);
 
-            if (slotAction) {
+            if (canChooseWeapon) {
+                renderWeaponPicker(slot, num);
+            } else if (slotAction) {
                 makeSlotAction(slot, slotAction.cue, slotAction.label, slotAction.action, slotAction.stateClass);
             } else if (isSelectedShooter) {
                 addSlotCue(slot, "SHOOTER SELECTED");
@@ -671,6 +1446,7 @@ function handleOnlineRoomState(packet) {
     if (!packet || !packet.room || !multiplayerMode) return;
     const room = packet.room;
     const event = packet.event;
+    if (event?.type === "game_started") resetAutoDrawPreference();
     const previousTurnId = onlineRoom?.players[onlineRoom.currentPlayer]?.id || null;
     const nextTurnId = room.players[room.currentPlayer]?.id || null;
     const turnChanged = previousTurnId !== null && previousTurnId !== nextTurnId;
@@ -688,10 +1464,19 @@ function handleOnlineRoomState(packet) {
             left: Boolean(player.left),
             miss: { 1:0, 2:0, 3:0, 4:0, 5:0 },
             drawings: player.drawings || { 1:{}, 2:{}, 3:{}, 4:{}, 5:{} },
-            weapons: player.weapons || { 1:"gun", 2:"gun", 3:"gun", 4:"gun", 5:"gun" }
+            weapons: player.weapons || { 1:"gun", 2:"gun", 3:"gun", 4:"gun", 5:"gun" },
+            weaponSelected: player.weaponSelected
+                || { 1:false, 2:false, 3:false, 4:false, 5:false }
         });
     });
+    if (onlineWeaponSubmissionPosition !== null
+        && playerData.find(player => player.id === myPlayerId)
+            ?.weaponSelected[onlineWeaponSubmissionPosition]) {
+        onlineWeaponSubmissionPosition = null;
+    }
     currentPlayer = room.currentPlayer;
+    reconcileOnlineDrawing(room);
+    if (room.pendingDraw) attackMode = null;
 
     if (room.pendingTransfer === null && !document.getElementById("transferOverlay").classList.contains("hidden")) {
         closeOnlineTransferOverlay();
@@ -741,6 +1526,9 @@ function renderOnlineGame(room, event = null) {
     const current = room.players[room.currentPlayer];
     const myTurn = current?.id === myPlayerId;
     const pendingTransfer = Boolean(room.pendingTransfer);
+    const pendingDraw = room.pendingDraw;
+    const weaponPosition = pendingWeaponPosition(playerData[currentPlayer]);
+    const pendingWeapon = room.hasRolled && weaponPosition !== null;
     const diceFace = document.getElementById("diceFace");
     const rollButton = document.getElementById("submitPage");
     const nextButton = document.getElementById("nextTurn");
@@ -757,18 +1545,39 @@ function renderOnlineGame(room, event = null) {
         : `Die shows ${shownRoll}`);
 
     rollButton.textContent = room.hasRolled ? "ROLL USED" : "ROLL DICE";
-    rollButton.disabled = !myTurn || room.hasRolled || pendingTransfer || diceRolling;
+    rollButton.disabled = !myTurn || room.hasRolled || pendingTransfer || pendingDraw || diceRolling;
     rollButton.classList.toggle("hidden", Boolean(room.hasRolled));
     nextButton.textContent = "END TURN";
-    nextButton.classList.toggle("hidden", !myTurn || !room.canEndTurn || pendingTransfer);
-    nextButton.disabled = pendingTransfer;
+    nextButton.classList.toggle("hidden", !myTurn || !room.canEndTurn
+        || pendingTransfer || pendingDraw || pendingWeapon);
+    nextButton.disabled = pendingTransfer || Boolean(pendingDraw) || pendingWeapon;
 
     if (room.pendingTransfer) {
         setMsg(room.pendingTransfer.playerId === myPlayerId
             ? "Choose where to move the rescued bullets."
             : `Waiting for ${room.pendingTransfer.playerName} to handle a bullet transfer.`);
+    } else if (pendingDraw) {
+        const drawingPlayer = room.players.find(player => player.id === pendingDraw.playerId);
+        const step = LOCAL_DRAW_STEPS.find(candidate => candidate.key === pendingDraw.step);
+        const stepName = step?.label || "character";
+        setMsg(pendingDraw.playerId === myPlayerId
+            ? `Draw ${stepName} for Position ${pendingDraw.position}. The server auto-draws when the 45-second timer expires.`
+            : `Waiting for ${drawingPlayer?.name || "the current player"} to draw Position ${pendingDraw.position}. The server auto-draws when the 45-second timer expires.`);
+    } else if (pendingWeapon) {
+        setMsg(myTurn
+            ? `Choose a weapon for Position ${weaponPosition} before ending your turn.`
+            : `Waiting for ${current?.name || "the current player"} to choose a weapon for Position ${weaponPosition}.`);
     } else if (event?.type === "roll") {
         setMsg(event.message);
+    } else if (event?.type === "weapon_selected") {
+        const selectedPlayer = room.players.find(player => player.id === event.playerId);
+        setMsg(`${selectedPlayer?.name || "Player"} selected a weapon for Position ${event.position}.`);
+    } else if (event?.type === "drawing_submitted") {
+        setMsg(`Position ${event.position}: drawing saved.`);
+    } else if (event?.type === "drawing_timeout") {
+        setMsg(`Position ${event.position}: drawing completed automatically.`);
+    } else if (event?.type === "drawing_cancelled") {
+        setMsg(`Position ${event.position}: pending drawing was cancelled.`);
     } else if (event?.type === "attack") {
         setMsg(event.message);
     } else if (event?.type === "transfer_expired") {
@@ -783,7 +1592,7 @@ function renderOnlineGame(room, event = null) {
             : "Roll used. End your turn when you are ready.");
     } else {
         setMsg(hasAmmo(playerData[currentPlayer])
-            ? "Roll the die, or attack with an armed Gun Hero."
+            ? "Roll the die, or attack with an armed position."
             : "Roll the die to develop one of your characters.");
     }
 
@@ -823,7 +1632,8 @@ function animateOnlineRoll(event) {
 async function rollOnlineDice() {
     if (!onlineRoom || onlineRoom.phase !== "playing"
         || onlineRoom.players[onlineRoom.currentPlayer]?.id !== myPlayerId
-        || onlineRoom.hasRolled || onlineRoom.pendingTransfer || diceRolling) {
+        || onlineRoom.hasRolled || onlineRoom.pendingTransfer
+        || onlineRoom.pendingDraw || diceRolling) {
         return;
     }
     const button = document.getElementById("submitPage");
@@ -839,6 +1649,7 @@ async function rollOnlineDice() {
 }
 
 async function submitOnlineAttack(fromPos, targetPlayerId, targetPos) {
+    if (onlineRoom?.pendingDraw || pendingWeaponPosition(playerData[currentPlayer]) !== null) return;
     attackMode = null;
     attackInFlight = true;
     updateAttackBanner();
@@ -855,6 +1666,14 @@ async function submitOnlineAttack(fromPos, targetPlayerId, targetPos) {
 }
 
 async function endOnlineTurn() {
+    if (onlineRoom?.pendingDraw) {
+        setMsg("Finish the pending drawing before ending your turn.");
+        return;
+    }
+    if (pendingWeaponPosition(playerData[currentPlayer]) !== null) {
+        setMsg("Choose a weapon before ending your turn.");
+        return;
+    }
     try {
         const result = await emitOnline("next_turn");
         if (!result.ok) throw new Error(result.error);
@@ -877,8 +1696,12 @@ function playOnlineAttackEffect(event, room) {
             showOnlineTransferOverlay(room.pendingTransfer);
         }
     };
-    if (window.DoodleKillFx) window.DoodleKillFx.play(document.body, event, finish);
-    else showEffect(event.title, event.message, finish);
+    playAttackAnimation(event, finish);
+}
+
+function playAttackAnimation(payload, done) {
+    if (window.DoodleKillFx) window.DoodleKillFx.play(document.body, payload, done);
+    else showEffect(payload.title, payload.message, done);
 }
 
 function showOnlineTransferOverlay(transfer) {
@@ -897,7 +1720,7 @@ function showOnlineTransferOverlay(transfer) {
     const description = document.createElement("p");
     description.id = "transferDescription";
     description.textContent =
-        `Your Position ${transfer.fromPos} was eliminated. Choose a live gun position for ${transfer.bullets} rescued bullet(s):`;
+        `Your Position ${transfer.fromPos} was eliminated. Choose a live weapon position for ${transfer.bullets} rescued bullet(s):`;
     const options = document.createElement("div");
     options.className = "transfer-options";
     const skip = document.createElement("button");
@@ -984,14 +1807,15 @@ function selectShooter(fromPos) {
     if (diceRolling || attackInFlight) return;
     attackMode = { phase: "selectTarget", from: fromPos };
     updateAttackBanner();
-    setMsg(`Position ${fromPos} selected as shooter! Choose an enemy gun hero marked FIRE AT TARGET.`);
+    setMsg(`Position ${fromPos} selected as shooter! Choose a live enemy position with a weapon.`);
     updateAttackBtn();
     renderBoard();
 }
 
 // ─── ATTACK PHASE 2: FIRE AT TARGET ──────────────────────────────────────────
 function fireAt(fromPos, targetPlayerIdx, targetPos) {
-    if (attackInFlight || diceRolling) return;
+    if (attackInFlight || diceRolling || localPendingDraw
+        || (multiplayerMode && onlineRoom?.pendingDraw)) return;
     const attacker = playerData[currentPlayer];
     const target   = playerData[targetPlayerIdx];
 
@@ -1000,10 +1824,11 @@ function fireAt(fromPos, targetPlayerIdx, targetPos) {
         return;
     }
 
-    // Attacks can only eliminate a live enemy position that has developed a gun.
-    if (attacker.ammo[fromPos] <= 0)         return;
-    if (target.positions[targetPos] < 4)      return;
-    if (target.eliminated[targetPos])        return;
+    // Attacks can only eliminate a live enemy position with a selected weapon.
+    if (attacker.ammo[fromPos] <= 0 || !isWeaponSelected(attacker, fromPos)
+        || pendingWeaponPosition(attacker) !== null) return;
+    if (target.positions[targetPos] < 4 || !isWeaponSelected(target, targetPos)) return;
+    if (target.eliminated[targetPos]) return;
 
     attackInFlight = true;
     attackMode     = null;
@@ -1014,47 +1839,58 @@ function fireAt(fromPos, targetPlayerIdx, targetPos) {
 
     // Capture target's bullets before wiping
     const rescueBullets = target.ammo[targetPos];
+    const attackerDrawing = cloneLocalDrawingParts(attacker.drawings[fromPos] || {});
+    const targetDrawing = cloneLocalDrawingParts(target.drawings[targetPos] || {});
+    const weapon = attacker.weapons[fromPos] || "gun";
 
     // Eliminate target's position
     target.positions[targetPos]  = 0;
     target.eliminated[targetPos] = true;
     target.ammo[targetPos]       = 0;
+    target.weaponSelected[targetPos] = false;
 
     const words = ["POW!", "ZAP!", "BAM!", "ZORCH!", "KA-BOOM!"];
-    showEffect(
-        words[Math.floor(Math.random() * words.length)],
-        `💥 ${target.name.toUpperCase()} — Position ${targetPos} ELIMINATED!`,
-        () => {
-            attackInFlight = false;
+    playAttackAnimation({
+        title: words[Math.floor(Math.random() * words.length)],
+        message: `💥 ${target.name.toUpperCase()} — Position ${targetPos} ELIMINATED!`,
+        weapon,
+        attackerName: attacker.name,
+        targetPlayerName: target.name,
+        fromPos,
+        targetPos,
+        attackerDrawing,
+        targetDrawing
+    }, () => {
+        attackInFlight = false;
 
-            // ── Victory check ──────────────────────────────────────────────
-            const allEnemiesDone = playerData.every((pl, i) =>
-                i === currentPlayer || isEliminated(pl));
-            if (allEnemiesDone) {
-                showEffect("🏆 VICTORY!", attacker.name.toUpperCase() + " WINS!", () => {
-                    showWinner(attacker.name);
-                }, 2000);
+        // ── Victory check ──────────────────────────────────────────────
+        const allEnemiesDone = playerData.every((pl, i) =>
+            i === currentPlayer || isEliminated(pl));
+        if (allEnemiesDone) {
+            showEffect("🏆 VICTORY!", attacker.name.toUpperCase() + " WINS!", () => {
+                showWinner(attacker.name);
+            }, 2000);
+            return;
+        }
+
+        // ── Bullet rescue: does the eliminated owner have other gun-heroes? ──
+        if (rescueBullets > 0) {
+            const otherGuns = positions.filter(n =>
+                n !== targetPos &&
+                target.positions[n] >= 4 &&
+                !target.eliminated[n] &&
+                isWeaponSelected(target, n)
+            );
+            if (otherGuns.length > 0) {
+                // Show transfer overlay for the target player
+                showTransferOverlay(target, targetPlayerIdx, targetPos, rescueBullets, otherGuns);
                 return;
             }
-
-            // ── Bullet rescue: does the eliminated owner have other gun-heroes? ──
-            if (rescueBullets > 0) {
-                const otherGuns = positions.filter(n =>
-                    n !== targetPos &&
-                    target.positions[n] >= 4 &&
-                    !target.eliminated[n]
-                );
-                if (otherGuns.length > 0) {
-                    // Show transfer overlay for the target player
-                    showTransferOverlay(target, targetPlayerIdx, targetPos, rescueBullets, otherGuns);
-                    return;
-                }
-                // No other gun-heroes → bullets simply lost
-            }
-
-            afterAttack();
+            // No other gun-heroes → bullets simply lost
         }
-    );
+
+        afterAttack();
+    });
 }
 
 function afterAttack() {
@@ -1147,7 +1983,7 @@ document.getElementById("submitPage").addEventListener("click", () => {
         rollOnlineDice();
         return;
     }
-    if (rollSubmitted) return;
+    if (rollSubmitted || localPendingDraw) return;
 
     rollSubmitted = true;
     diceRolling = true;
@@ -1181,7 +2017,7 @@ document.getElementById("submitPage").addEventListener("click", () => {
         rollButton.classList.add("hidden");
         diceFace.querySelector("span").textContent = String(roll);
         diceFace.setAttribute("aria-label", `Die shows ${roll}`);
-        document.getElementById("nextTurn").classList.remove("hidden");
+        document.getElementById("nextTurn").classList.add("hidden");
 
         const p = playerData[currentPlayer];
         const num = positions[roll - 1];
@@ -1190,12 +2026,17 @@ document.getElementById("submitPage").addEventListener("click", () => {
 
         if (p.eliminated[num]) {
             setMsg(`🎲 Rolled ${roll} → Position ${num} was eliminated — cannot develop.`);
+        } else if (stage < LOCAL_DRAW_STEPS.length) {
+            beginLocalDrawing(currentPlayer, num, stage);
+            return;
         } else if (stage < 5) {
             p.positions[num]++;
             floatingLabel = "LEVEL UP";
             if (p.positions[num] === 5) {
                 p.ammo[num] = 1;
-                setMsg(`🎲 Rolled ${roll} → Position ${num}: GUN HERO unlocked! +1 bullet loaded.`);
+                setMsg(`🎲 Rolled ${roll} → Position ${num}: Weapon armed! +1 bullet loaded.`);
+            } else if (p.positions[num] === 4) {
+                setMsg(`🎲 Rolled ${roll} → Position ${num}: Choose a weapon to complete this position.`);
             } else {
                 setMsg(`🎲 Rolled ${roll} → Position ${num}: ${stages[p.positions[num]]} added.`);
             }
@@ -1203,9 +2044,13 @@ document.getElementById("submitPage").addEventListener("click", () => {
             // Already fully developed — stack +1 bullet
             p.ammo[num]++;
             floatingLabel = "+1 ⚡";
-            setMsg(`🎲 Rolled ${roll} → Position ${num} already a Gun Hero — +1 bullet stacked! (${p.ammo[num]} total)`);
+            setMsg(`🎲 Rolled ${roll} → Position ${num} already armed — +1 bullet stacked! (${p.ammo[num]} total)`);
         }
 
+        const nextButton = document.getElementById("nextTurn");
+        const hasPendingWeapon = pendingWeaponPosition(p) !== null;
+        nextButton.classList.toggle("hidden", hasPendingWeapon);
+        nextButton.disabled = hasPendingWeapon;
         renderBoard();
         const developedSlot = Array.from(document.querySelectorAll(".board-player.current .slot"))
             .find(slot => slot.dataset.pos === String(num));
@@ -1231,6 +2076,7 @@ document.getElementById("leaveGameBtn").addEventListener("click", async () => {
         await leaveOnlineRoom();
         return;
     }
+    resetLocalDrawing();
     gameScreen.classList.add("hidden");
     homeScreen.classList.remove("hidden");
 });
@@ -1238,6 +2084,11 @@ document.getElementById("leaveGameBtn").addEventListener("click", async () => {
 document.getElementById("nextTurn").addEventListener("click", () => {
     if (multiplayerMode) {
         endOnlineTurn();
+        return;
+    }
+    if (localPendingDraw) return;
+    if (pendingWeaponPosition(playerData[currentPlayer]) !== null) {
+        setMsg("Choose a weapon before ending your turn.");
         return;
     }
     let next = (currentPlayer + 1) % playerData.length;
@@ -1251,7 +2102,7 @@ document.getElementById("nextTurn").addEventListener("click", () => {
 });
 
 // ─── HERO DRAWING ─────────────────────────────────────────────────────────────
-function drawCharacter(canvas, stage, ammo) {
+function drawCharacter(canvas, stage, ammo, weapon = "gun") {
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const sc = canvas.width / 180;
@@ -1386,7 +2237,7 @@ function drawCharacter(canvas, stage, ammo) {
     }
 
     // Comic-style blaster with a bright barrel.
-    if (stage >= 4) {
+    if (stage >= 4 && weapon === "gun") {
         ctx.fillStyle = "#566176";
         ctx.strokeStyle = outline;
         ctx.lineWidth = s(2);
@@ -1422,6 +2273,79 @@ function drawCharacter(canvas, stage, ammo) {
             ctx.fillText(`+${loaded - 8}`, x(140), s(100));
         }
     }
+}
+
+function drawHeldWeapon(canvas, weapon, hasSavedDrawing) {
+    const ctx = canvas.getContext("2d");
+    const width = (hasSavedDrawing ? 0.16 : 0.26) * canvas.width;
+    const height = 0.15 * canvas.height;
+    const x = (hasSavedDrawing ? 0.82 : 0.70) * canvas.width;
+    const y = (hasSavedDrawing ? 0.60 : 0.36) * canvas.height;
+
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(width / 40, height / 18);
+    ctx.lineWidth = 1.8;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.strokeStyle = "#20243a";
+
+    if (weapon === "gun") {
+        ctx.fillStyle = "#566176";
+        ctx.fillRect(7, 5, 23, 9);
+        ctx.strokeRect(7, 5, 23, 9);
+        ctx.fillRect(29, 7, 9, 5);
+        ctx.strokeRect(29, 7, 9, 5);
+        ctx.beginPath();
+        ctx.moveTo(12, 14);
+        ctx.lineTo(19, 14);
+        ctx.lineTo(17, 18);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+    } else if (weapon === "knife") {
+        ctx.fillStyle = "#f0b938";
+        ctx.fillRect(2, 7, 14, 5);
+        ctx.strokeRect(2, 7, 14, 5);
+        ctx.beginPath();
+        ctx.moveTo(15, 5);
+        ctx.lineTo(38, 9.5);
+        ctx.lineTo(15, 14);
+        ctx.closePath();
+        ctx.fillStyle = "#dce8f4";
+        ctx.fill();
+        ctx.stroke();
+    } else if (weapon === "driller") {
+        ctx.fillStyle = "#f0b938";
+        ctx.fillRect(2, 6, 8, 6);
+        ctx.strokeRect(2, 6, 8, 6);
+        ctx.fillStyle = "#566176";
+        ctx.fillRect(10, 4, 20, 10);
+        ctx.strokeRect(10, 4, 20, 10);
+        ctx.beginPath();
+        ctx.moveTo(30, 5);
+        ctx.lineTo(39, 9);
+        ctx.lineTo(30, 13);
+        ctx.closePath();
+        ctx.fillStyle = "#dce8f4";
+        ctx.fill();
+        ctx.stroke();
+    } else if (weapon === "saw") {
+        ctx.fillStyle = "#f0b938";
+        ctx.fillRect(2, 6, 10, 6);
+        ctx.strokeRect(2, 6, 10, 6);
+        ctx.beginPath();
+        ctx.arc(25, 9, 7, 0, Math.PI * 2);
+        ctx.fillStyle = "#dce8f4";
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(25, 9, 2, 0, Math.PI * 2);
+        ctx.fillStyle = "#566176";
+        ctx.fill();
+    }
+
+    ctx.restore();
 }
 
 // ─── BATTLE EFFECT OVERLAY ────────────────────────────────────────────────────
@@ -1519,6 +2443,8 @@ function showWinner(winnerName) {
         }
         vs.classList.add("hidden");
         gameScreen.classList.remove("hidden");
+        resetLocalDrawing();
+        resetAutoDrawPreference();
         const names = playerData.map(p => p.name);
         playerData.length = 0;
         names.forEach(name => {
@@ -1529,7 +2455,8 @@ function showWinner(winnerName) {
                 ammo:       { 1:0, 2:0, 3:0, 4:0, 5:0 },
                 miss:       { 1:0, 2:0, 3:0, 4:0, 5:0 },
                 drawings:   { 1:{}, 2:{}, 3:{}, 4:{}, 5:{} },
-                weapons:    { 1:"gun", 2:"gun", 3:"gun", 4:"gun", 5:"gun" }
+                weapons:    { 1:"gun", 2:"gun", 3:"gun", 4:"gun", 5:"gun" },
+                weaponSelected: { 1:false, 2:false, 3:false, 4:false, 5:false }
             });
         });
         currentPlayer  = 0; rollSubmitted = false; diceRolling = false;
