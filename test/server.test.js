@@ -4,6 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { io: createClient } = require("socket.io-client");
 const { createGameServer } = require("../server");
+const { rollDie } = require("../dice");
 
 async function createHarness(options = {}) {
     const game = createGameServer(options);
@@ -56,6 +57,20 @@ function waitForRoomState(socket, predicate = () => true) {
     });
 }
 
+test("shared dice excludes eliminated positions and forces longest missed live position", () => {
+    const miss = { 1: 0, 2: 9, 3: 0, 4: 0, 5: 0 };
+    assert.equal(rollDie(miss, [2], () => 0), 2);
+    assert.equal(miss[2], 0);
+
+    const allMiss = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    let longest = 0;
+    for (let i = 0; i < 10000; i++) {
+        rollDie(allMiss, [1, 2, 3, 4, 5], (min, max) => min + (i % (max - min)));
+        longest = Math.max(longest, ...Object.values(allMiss));
+    }
+    assert.ok(longest <= 12);
+});
+
 test("rooms normalize codes, protect host actions, and enforce one roll per turn", async t => {
     const harness = await createHarness({ rollRandomInt: minimum => minimum });
     t.after(harness.close);
@@ -105,7 +120,7 @@ test("attacks require a live enemy gun position and reject self-targeting", asyn
     const host = await harness.connect();
     const guest = await harness.connect();
     const created = await emitAck(host, "create_room", { playerName: "Host", maxPlayers: 2 });
-    await emitAck(guest, "join_room", { roomCode: created.roomCode, playerName: "Guest" });
+    const joined = await emitAck(guest, "join_room", { roomCode: created.roomCode, playerName: "Guest" });
     await emitAck(host, "start_game");
 
     const room = harness.game.rooms.get(created.roomCode);
@@ -241,18 +256,38 @@ test("room creation rejects invalid player limits", async t => {
     assert.equal(harness.game.rooms.size, 0);
 });
 
-test("a disconnected active player is skipped after the grace period", async t => {
+test("leaving mid-game continues with three players and forfeits all positions", async t => {
+    const harness = await createHarness();
+    t.after(harness.close);
+    const host = await harness.connect();
+    const guest = await harness.connect();
+    const third = await harness.connect();
+    const created = await emitAck(host, "create_room", { playerName: "Host", maxPlayers: 3 });
+    await emitAck(guest, "join_room", { roomCode: created.roomCode, playerName: "Guest" });
+    await emitAck(third, "join_room", { roomCode: created.roomCode, playerName: "Third" });
+    await emitAck(host, "start_game");
+
+    const left = waitForRoomState(guest, packet => packet.event?.type === "player_left");
+    assert.equal((await emitAck(host, "leave_room")).ok, true);
+    const update = await left;
+    assert.equal(update.room.phase, "playing");
+    assert.equal(update.room.players[0].left, true);
+    assert.equal(update.room.players.filter(player => !player.left).length, 2);
+});
+
+test("a disconnected active player forfeits and the remaining player wins", async t => {
     const harness = await createHarness({ turnDisconnectGraceMs: 25 });
     t.after(harness.close);
     const host = await harness.connect();
     const guest = await harness.connect();
     const created = await emitAck(host, "create_room", { playerName: "Host", maxPlayers: 2 });
-    await emitAck(guest, "join_room", { roomCode: created.roomCode, playerName: "Guest" });
+    const joined = await emitAck(guest, "join_room", { roomCode: created.roomCode, playerName: "Guest" });
     await emitAck(host, "start_game");
 
-    const skipped = waitForRoomState(guest, packet => packet.event?.type === "turn_skipped");
+    const forfeited = waitForRoomState(guest, packet => packet.event?.type === "turn_skipped");
     host.disconnect();
-    const update = await skipped;
-    assert.equal(update.room.currentPlayer, 1);
-    assert.equal(update.room.players[0].connected, false);
+    const update = await forfeited;
+    assert.equal(update.room.phase, "finished");
+    assert.equal(update.room.winnerId, joined.playerId);
+    assert.equal(update.room.players[0].left, true);
 });

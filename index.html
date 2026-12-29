@@ -128,13 +128,11 @@
 
                 <p id="gameMessage" aria-live="polite" tabindex="-1">Ready to roll...</p>
                 <div id="attackBanner" class="attack-banner hidden" aria-live="polite"></div>
+                <button id="nextTurn" class="secondary-btn hidden">NEXT PLAYER</button>
+                <button id="leaveGameBtn" class="secondary-btn leave-game-btn" type="button">LEAVE GAME</button>
             </div>
 
             <div id="gameBoard" class="game-board"></div>
-
-            <button id="nextTurn" class="secondary-btn hidden">
-                NEXT PLAYER
-            </button>
 
             <footer>DRAW • DEVELOP • BATTLE</footer>
         </section>
@@ -148,6 +146,8 @@
     <!-- TRANSFER OVERLAY — injected by JS, defined here for structure -->
     <div id="transferOverlay" class="transfer-overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="transferTitle" aria-describedby="transferDescription" tabindex="-1"></div>
 
+    <script src="dice.js"></script>
+    <script src="kill-fx.js"></script>
     <script src="script.js"></script>
 </body>
 </html>

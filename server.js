@@ -6,6 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 const express = require("express");
 const { Server } = require("socket.io");
+const { rollDie } = require("./dice");
 
 const POSITIONS = [1, 2, 3, 4, 5];
 const ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -26,9 +27,9 @@ function createGameServer(options = {}) {
     const io = new Server(server, socketOptions);
     const rooms = new Map();
     const requestWindows = new Map();
-    const turnDisconnectGraceMs = options.turnDisconnectGraceMs ?? 30000;
+    const turnDisconnectGraceMs = options.turnDisconnectGraceMs ?? 60000;
     const transferTimeoutMs = options.transferTimeoutMs ?? 60000;
-    const idleRoomMs = options.idleRoomMs ?? 60 * 60 * 1000;
+    const idleRoomMs = options.idleRoomMs ?? 2 * 60 * 1000;
     const rollRandomInt = options.rollRandomInt || crypto.randomInt;
 
     app.get("/health", (_request, response) => {
@@ -39,6 +40,8 @@ function createGameServer(options = {}) {
     app.get("/index.html", sendWorkspaceFile("index.html"));
     app.get("/style.css", sendWorkspaceFile("style.css"));
     app.get("/script.js", sendWorkspaceFile("script.js"));
+    app.get("/dice.js", sendWorkspaceFile("dice.js"));
+    app.get("/kill-fx.js", sendWorkspaceFile("kill-fx.js"));
     app.get("/favicon.ico", (_request, response) => response.status(204).end());
 
     function sendWorkspaceFile(fileName) {
@@ -95,7 +98,7 @@ function createGameServer(options = {}) {
     }
 
     function tokenMatches(token, storedHash) {
-        if (typeof token !== "string" || !/^[a-f0-9]{64}$/i.test(token)) return false;
+        if (typeof token !== "string" || !storedHash || !/^[a-f0-9]{64}$/i.test(token)) return false;
         return crypto.timingSafeEqual(tokenHash(token), storedHash);
     }
 
@@ -111,7 +114,10 @@ function createGameServer(options = {}) {
         return {
             positions: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 },
             eliminated: { 1: false, 2: false, 3: false, 4: false, 5: false },
-            ammo: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }
+            ammo: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 },
+            miss: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 },
+            weapons: { 1: "gun", 2: "gun", 3: "gun", 4: "gun", 5: "gun" },
+            drawings: { 1: {}, 2: {}, 3: {}, 4: {}, 5: {} }
         };
     }
 
@@ -121,6 +127,7 @@ function createGameServer(options = {}) {
             tokenHash: tokenHash(token),
             socketId: socket.id,
             connected: true,
+            left: false,
             name: normalizeName(name, `Player ${index + 1}`),
             ...emptyPlayerState()
         };
@@ -158,9 +165,14 @@ function createGameServer(options = {}) {
                 id: player.id,
                 name: player.name,
                 connected: player.connected,
+                left: player.left,
                 positions: { ...player.positions },
                 eliminated: { ...player.eliminated },
-                ammo: { ...player.ammo }
+                ammo: { ...player.ammo },
+                weapons: { ...player.weapons },
+                drawings: Object.fromEntries(Object.entries(player.drawings).map(([position, parts]) =>
+                    [position, JSON.parse(JSON.stringify(parts))]
+                ))
             })),
             currentPlayer: room.currentPlayer,
             hasRolled: room.hasRolled,
@@ -221,6 +233,7 @@ function createGameServer(options = {}) {
     function clearTimers(room) {
         clearRoomTimer(room, "turnTimer");
         clearRoomTimer(room, "transferTimer");
+        clearRoomTimer(room, "drawTimer");
         clearRoomTimer(room, "idleTimer");
     }
 
@@ -246,10 +259,55 @@ function createGameServer(options = {}) {
         room.turnTimer = setTimeout(() => {
             const current = room.players[room.currentPlayer];
             if (room.phase !== "playing" || current?.id !== player.id || current.connected) return;
-            room.canEndTurn = true;
-            advanceTurn(room, "turn_skipped");
+            markPlayerLeft(room, current, "turn_skipped");
         }, turnDisconnectGraceMs);
         room.turnTimer.unref?.();
+    }
+
+    function markPlayerLeft(room, player, eventType = "player_left") {
+        if (!player || player.left) return;
+        player.left = true;
+        player.connected = false;
+        player.socketId = null;
+        player.tokenHash = null;
+        for (const position of POSITIONS) {
+            player.eliminated[position] = true;
+            player.positions[position] = 0;
+            player.ammo[position] = 0;
+        }
+        clearRoomTimer(room, "drawTimer");
+        if (room.pendingTransfer?.playerId === player.id) {
+            clearRoomTimer(room, "transferTimer");
+            room.pendingTransfer = null;
+        }
+        if (room.pendingDraw?.playerId === player.id) {
+            room.pendingDraw = null;
+        }
+
+        if (room.hostPlayerId === player.id) {
+            room.hostPlayerId = room.players.find(candidate =>
+                candidate.connected && !candidate.left
+            )?.id || null;
+        }
+        const remaining = room.players.filter(candidate =>
+            !candidate.left && !isEliminated(candidate)
+        );
+        if (remaining.length === 1) {
+            const winner = remaining[0];
+            room.phase = "finished";
+            room.winnerId = winner.id;
+            room.winnerName = winner.name;
+            room.canEndTurn = false;
+            clearTimers(room);
+            emitRoom(room, { type: eventType, playerId: player.id });
+        } else if (room.phase === "playing") {
+            const wasCurrent = isCurrentPlayer(room, player);
+            if (wasCurrent) advanceTurn(room, eventType);
+            else emitRoom(room, { type: eventType, playerId: player.id });
+        } else {
+            emitRoom(room, { type: eventType, playerId: player.id });
+        }
+        scheduleIdleCleanup(room);
     }
 
     function advanceTurn(room, eventType = "turn_changed") {
@@ -258,7 +316,7 @@ function createGameServer(options = {}) {
 
         for (let offset = 1; offset <= room.players.length; offset++) {
             const candidateIndex = (room.currentPlayer + offset) % room.players.length;
-            if (!isEliminated(room.players[candidateIndex])) {
+            if (!room.players[candidateIndex].left && !isEliminated(room.players[candidateIndex])) {
                 room.currentPlayer = candidateIndex;
                 break;
             }
@@ -295,10 +353,12 @@ function createGameServer(options = {}) {
             canEndTurn: false,
             lastRoll: null,
             pendingTransfer: null,
+            pendingDraw: null,
             winnerId: null,
             winnerName: null,
             turnTimer: null,
             transferTimer: null,
+            drawTimer: null,
             idleTimer: null
         };
         rooms.set(code, room);
@@ -356,7 +416,7 @@ function createGameServer(options = {}) {
         const { room, player } = membership;
         if (room.phase !== "lobby") return fail(callback, "This room is not waiting to start.");
         if (room.hostPlayerId !== player.id) return fail(callback, "Only the host can start the game.");
-        if (room.players.filter(candidate => candidate.connected).length < 2) {
+        if (room.players.filter(candidate => candidate.connected && !candidate.left).length < 2) {
             return fail(callback, "At least two connected players are needed.");
         }
 
@@ -380,7 +440,8 @@ function createGameServer(options = {}) {
         if (room.pendingTransfer) return fail(callback, "Wait for the bullet transfer to finish.");
         if (room.hasRolled) return fail(callback, "You have already rolled this turn.");
 
-        const roll = rollRandomInt(1, 6);
+        const live = POSITIONS.filter(position => !player.eliminated[position]);
+        const roll = rollDie(player.miss, live, rollRandomInt);
         const stage = player.positions[roll];
         let message;
         if (player.eliminated[roll]) {
@@ -431,6 +492,8 @@ function createGameServer(options = {}) {
             return fail(callback, "Choose a live enemy position with a gun.");
         }
 
+        const attackerSnapshot = JSON.parse(JSON.stringify(attacker.drawings));
+        const targetSnapshot = JSON.parse(JSON.stringify(target.drawings));
         attacker.ammo[fromPos]--;
         const rescueBullets = target.ammo[targetPos];
         target.positions[targetPos] = 0;
@@ -477,14 +540,36 @@ function createGameServer(options = {}) {
             type: "attack",
             attackerId: attacker.id,
             attackerName: attacker.name,
+            fromPos,
+            weapon: attacker.weapons[fromPos] || "gun",
             targetPlayerId: target.id,
             targetPlayerName: target.name,
             targetPos,
+            attackerDrawings: attackerSnapshot,
+            targetDrawings: targetSnapshot,
             title: impactWords[crypto.randomInt(impactWords.length)],
             message: `💥 ${target.name.toUpperCase()} — Position ${targetPos} ELIMINATED!`,
             winnerId: allEnemiesOut ? attacker.id : null,
             winnerName: allEnemiesOut ? attacker.name : null
         });
+        acknowledge(callback, { ok: true });
+    }
+
+    function setWeapon(socket, payload, callback) {
+        if (typeof callback !== "function" || !validObject(payload)) return;
+        const membership = getMembership(socket);
+        if (!membership) return fail(callback, "You are no longer connected to that room.");
+        const { room, player } = membership;
+        if (!POSITIONS.includes(payload.position) || room.phase !== "playing"
+            || !isCurrentPlayer(room, player)) return fail(callback, "Choose a valid weapon position.");
+        if (!["gun", "knife", "driller", "saw"].includes(payload.weapon)) {
+            return fail(callback, "Choose a valid weapon.");
+        }
+        if (player.positions[payload.position] !== 4 || player.eliminated[payload.position]) {
+            return fail(callback, "That position is not ready for a weapon.");
+        }
+        player.weapons[payload.position] = payload.weapon;
+        emitRoom(room, { type: "weapon_selected", playerId: player.id, position: payload.position });
         acknowledge(callback, { ok: true });
     }
 
@@ -544,7 +629,11 @@ function createGameServer(options = {}) {
             return fail(callback, "At least two connected players are needed for a rematch.");
         }
 
-        room.players.forEach(candidate => Object.assign(candidate, emptyPlayerState()));
+        room.players.filter(candidate => !candidate.left).forEach(candidate => {
+            Object.assign(candidate, emptyPlayerState());
+            candidate.left = false;
+            candidate.connected = true;
+        });
         room.phase = "playing";
         room.currentPlayer = room.players.findIndex(candidate => candidate.connected);
         room.hasRolled = false;
@@ -562,22 +651,18 @@ function createGameServer(options = {}) {
         const membership = getMembership(socket);
         if (!membership) return fail(callback, "You are not in a room.");
         const { room, player } = membership;
-        if (room.phase === "playing") {
-            return fail(callback, "You cannot leave an active game. You can reconnect if disconnected.");
-        }
-
-        room.players = room.players.filter(candidate => candidate.id !== player.id);
         socket.leave(room.code);
         delete socket.data.roomCode;
         delete socket.data.playerId;
-        if (room.hostPlayerId === player.id) {
-            room.hostPlayerId = room.players.find(candidate => candidate.connected)?.id || null;
-        }
-        if (room.players.length === 0) {
-            deleteRoom(room);
+        if (room.phase === "playing") {
+            markPlayerLeft(room, player);
         } else {
-            emitRoom(room, { type: "player_left", playerId: player.id });
-            scheduleIdleCleanup(room);
+            room.players = room.players.filter(candidate => candidate.id !== player.id);
+            if (room.hostPlayerId === player.id) {
+                room.hostPlayerId = room.players.find(candidate => candidate.connected)?.id || null;
+            }
+            if (room.players.length === 0) deleteRoom(room);
+            else emitRoom(room, { type: "player_left", playerId: player.id });
         }
         acknowledge(callback, { ok: true });
     }
@@ -597,6 +682,7 @@ function createGameServer(options = {}) {
         }
         const player = room.players.find(candidate => tokenMatches(payload.token, candidate.tokenHash));
         if (!player) return fail(callback, "Reconnect session not found. Create or join a room again.");
+        if (player.left) return fail(callback, "This player has left the game.");
         if (player.connected && player.socketId !== socket.id) {
             io.sockets.sockets.get(player.socketId)?.disconnect(true);
         }
@@ -631,6 +717,7 @@ function createGameServer(options = {}) {
         socket.on("skip_transfer", callback =>
             completeTransfer(socket, null, callback, true)
         );
+        socket.on("set_weapon", (payload, callback) => setWeapon(socket, payload, callback));
         socket.on("next_turn", callback => nextTurn(socket, callback));
         socket.on("restart_game", callback => restartGame(socket, callback));
         socket.on("leave_room", callback => leaveRoom(socket, callback));

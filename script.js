@@ -379,10 +379,33 @@ function restoreSavedOnlineRoom() {
     onlineSession = saved;
     homeScreen.classList.add("hidden");
     onlineScreen.classList.remove("hidden");
-    setOnlineMessage("Reconnecting to your room...");
-    ensureOnlineSocket()
-        .then(() => resumeOnlineRoom())
-        .catch(error => setOnlineMessage(error.message));
+    const message = document.getElementById("onlineMessage");
+    message.textContent = "A saved Doodle Duel room is available.";
+    const choices = document.createElement("div");
+    choices.className = "rejoin-actions";
+    const rejoin = document.createElement("button");
+    rejoin.type = "button";
+    rejoin.textContent = "REJOIN";
+    rejoin.addEventListener("click", () => {
+        choices.remove();
+        setOnlineMessage("Rejoining your room...");
+        ensureOnlineSocket()
+            .then(() => resumeOnlineRoom())
+            .catch(error => setOnlineMessage(error.message));
+    });
+    const leave = document.createElement("button");
+    leave.type = "button";
+    leave.className = "secondary-btn";
+    leave.textContent = "LEAVE OLD GAME";
+    leave.addEventListener("click", () => {
+        clearSavedOnlineSession();
+        onlineSession = null;
+        choices.remove();
+        homeScreen.classList.remove("hidden");
+        onlineScreen.classList.add("hidden");
+    });
+    choices.append(rejoin, leave);
+    message.appendChild(choices);
 }
 
 // ─── LOBBY → GAME ─────────────────────────────────────────────────────────────
@@ -393,7 +416,10 @@ document.getElementById("continueBtn").addEventListener("click", () => {
             name:       inp.value.trim() || `Player ${i + 1}`,
             positions:  { 1:0, 2:0, 3:0, 4:0, 5:0 },
             eliminated: { 1:false, 2:false, 3:false, 4:false, 5:false },
-            ammo:       { 1:0, 2:0, 3:0, 4:0, 5:0 }
+            ammo:       { 1:0, 2:0, 3:0, 4:0, 5:0 },
+            miss:       { 1:0, 2:0, 3:0, 4:0, 5:0 },
+            drawings:   { 1:{}, 2:{}, 3:{}, 4:{}, 5:{} },
+            weapons:    { 1:"gun", 2:"gun", 3:"gun", 4:"gun", 5:"gun" }
         });
     });
     currentPlayer   = 0;
@@ -422,6 +448,7 @@ function startTurn() {
     const rollButton = document.getElementById("submitPage");
     rollButton.textContent = "ROLL DICE";
     rollButton.disabled = false;
+    rollButton.classList.remove("hidden");
     document.getElementById("nextTurn").classList.add("hidden");
 
     // Show / hide the Attack Mode button
@@ -657,7 +684,11 @@ function handleOnlineRoomState(packet) {
             connected: player.connected,
             positions: { ...player.positions },
             eliminated: { ...player.eliminated },
-            ammo: { ...player.ammo }
+            ammo: { ...player.ammo },
+            left: Boolean(player.left),
+            miss: { 1:0, 2:0, 3:0, 4:0, 5:0 },
+            drawings: player.drawings || { 1:{}, 2:{}, 3:{}, 4:{}, 5:{} },
+            weapons: player.weapons || { 1:"gun", 2:"gun", 3:"gun", 4:"gun", 5:"gun" }
         });
     });
     currentPlayer = room.currentPlayer;
@@ -727,6 +758,7 @@ function renderOnlineGame(room, event = null) {
 
     rollButton.textContent = room.hasRolled ? "ROLL USED" : "ROLL DICE";
     rollButton.disabled = !myTurn || room.hasRolled || pendingTransfer || diceRolling;
+    rollButton.classList.toggle("hidden", Boolean(room.hasRolled));
     nextButton.textContent = "END TURN";
     nextButton.classList.toggle("hidden", !myTurn || !room.canEndTurn || pendingTransfer);
     nextButton.disabled = pendingTransfer;
@@ -765,6 +797,7 @@ function resetOnlineDice() {
     diceRolling = false;
     const diceFace = document.getElementById("diceFace");
     diceFace.classList.remove("rolling", "landed");
+    document.getElementById("submitPage").classList.remove("hidden");
 }
 
 function animateOnlineRoll(event) {
@@ -831,7 +864,7 @@ async function endOnlineTurn() {
 }
 
 function playOnlineAttackEffect(event, room) {
-    showEffect(event.title, event.message, () => {
+    const finish = () => {
         attackInFlight = false;
         if (event.winnerId) {
             showEffect("🏆 VICTORY!", `${event.winnerName} WINS!`, () => {
@@ -843,7 +876,9 @@ function playOnlineAttackEffect(event, room) {
         if (room.pendingTransfer?.playerId === myPlayerId) {
             showOnlineTransferOverlay(room.pendingTransfer);
         }
-    });
+    };
+    if (window.DoodleKillFx) window.DoodleKillFx.play(document.body, event, finish);
+    else showEffect(event.title, event.message, finish);
 }
 
 function showOnlineTransferOverlay(transfer) {
@@ -1128,7 +1163,13 @@ document.getElementById("submitPage").addEventListener("click", () => {
     updateAttackBanner();
     updateAttackBtn();
 
-    const roll = Math.floor(Math.random() * 5) + 1;
+    const pBeforeRoll = playerData[currentPlayer];
+    const live = positions.filter(num => !pBeforeRoll.eliminated[num]);
+    const roll = window.DoodleDice.rollDie(
+        pBeforeRoll.miss,
+        live,
+        (min, max) => min + Math.floor(Math.random() * (max - min))
+    );
     setMsg("🎲 Rolling...");
 
     window.setTimeout(() => {
@@ -1137,6 +1178,7 @@ document.getElementById("submitPage").addEventListener("click", () => {
         diceFace.classList.add("landed");
         window.setTimeout(() => diceFace.classList.remove("landed"), 450);
         rollButton.textContent = "ROLL USED";
+        rollButton.classList.add("hidden");
         diceFace.querySelector("span").textContent = String(roll);
         diceFace.setAttribute("aria-label", `Die shows ${roll}`);
         document.getElementById("nextTurn").classList.remove("hidden");
@@ -1182,7 +1224,17 @@ document.getElementById("submitPage").addEventListener("click", () => {
     }, 750);
 });
 
-// ─── NEXT PLAYER ──────────────────────────────────────────────────────────────
+// ─── LEAVE / NEXT PLAYER ─────────────────────────────────────────────────────
+document.getElementById("leaveGameBtn").addEventListener("click", async () => {
+    if (!window.confirm("Leave this game? This will forfeit your position.")) return;
+    if (multiplayerMode) {
+        await leaveOnlineRoom();
+        return;
+    }
+    gameScreen.classList.add("hidden");
+    homeScreen.classList.remove("hidden");
+});
+
 document.getElementById("nextTurn").addEventListener("click", () => {
     if (multiplayerMode) {
         endOnlineTurn();
@@ -1474,7 +1526,10 @@ function showWinner(winnerName) {
                 name,
                 positions:  { 1:0, 2:0, 3:0, 4:0, 5:0 },
                 eliminated: { 1:false, 2:false, 3:false, 4:false, 5:false },
-                ammo:       { 1:0, 2:0, 3:0, 4:0, 5:0 }
+                ammo:       { 1:0, 2:0, 3:0, 4:0, 5:0 },
+                miss:       { 1:0, 2:0, 3:0, 4:0, 5:0 },
+                drawings:   { 1:{}, 2:{}, 3:{}, 4:{}, 5:{} },
+                weapons:    { 1:"gun", 2:"gun", 3:"gun", 4:"gun", 5:"gun" }
             });
         });
         currentPlayer  = 0; rollSubmitted = false; diceRolling = false;
