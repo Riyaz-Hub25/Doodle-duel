@@ -12,6 +12,76 @@ const POSITIONS = [1, 2, 3, 4, 5];
 const ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const ROOM_CODE_LENGTH = 6;
 const NAME_LIMIT = 18;
+const DRAWING_STEPS = [
+    { key: "head_face", parts: ["head", "face"], label: "head and face" },
+    { key: "body", parts: ["body"], label: "body" },
+    { key: "arms_legs", parts: ["arms", "legs"], label: "arms and legs" }
+];
+const DRAWING_PART_REGIONS = {
+    head: [{ left: 0.2, top: 0.04, right: 0.8, bottom: 0.4 }],
+    face: [{ left: 0.3, top: 0.14, right: 0.7, bottom: 0.36 }],
+    body: [{ left: 0.34, top: 0.38, right: 0.66, bottom: 0.72 }],
+    arms: [
+        { left: 0.12, top: 0.39, right: 0.42, bottom: 0.72 },
+        { left: 0.58, top: 0.39, right: 0.88, bottom: 0.72 },
+        { left: 0.42, top: 0.39, right: 0.58, bottom: 0.52 }
+    ],
+    legs: [{ left: 0.29, top: 0.72, right: 0.71, bottom: 0.98 }]
+};
+const MAX_DRAWING_STROKES = 128;
+const MAX_DRAWING_POINTS = 5000;
+const BUILT_IN_DRAWINGS = {
+    head: [[
+        { x: 0.5, y: 0.06 }, { x: 0.34, y: 0.09 }, { x: 0.24, y: 0.2 },
+        { x: 0.25, y: 0.31 }, { x: 0.38, y: 0.38 }, { x: 0.62, y: 0.38 },
+        { x: 0.75, y: 0.31 }, { x: 0.76, y: 0.2 }, { x: 0.66, y: 0.09 },
+        { x: 0.5, y: 0.06 }
+    ]],
+    face: [
+        [{ x: 0.4, y: 0.2 }, { x: 0.44, y: 0.2 }],
+        [{ x: 0.56, y: 0.2 }, { x: 0.6, y: 0.2 }],
+        [{ x: 0.4, y: 0.29 }, { x: 0.5, y: 0.32 }, { x: 0.6, y: 0.29 }]
+    ],
+    body: [[{ x: 0.5, y: 0.42 }, { x: 0.5, y: 0.71 }]],
+    arms: [[
+        { x: 0.5, y: 0.46 }, { x: 0.32, y: 0.54 }, { x: 0.16, y: 0.64 }
+    ], [
+        { x: 0.5, y: 0.46 }, { x: 0.68, y: 0.54 }, { x: 0.84, y: 0.64 }
+    ]],
+    legs: [
+        [{ x: 0.5, y: 0.74 }, { x: 0.38, y: 0.96 }],
+        [{ x: 0.5, y: 0.74 }, { x: 0.62, y: 0.96 }]
+    ]
+};
+
+function isDrawingPointInRegion(part, point) {
+    return DRAWING_PART_REGIONS[part]?.some(region =>
+        point.x >= region.left && point.x <= region.right
+        && point.y >= region.top && point.y <= region.bottom
+    ) === true;
+}
+
+function isDrawingStrokeInRegion(part, stroke) {
+    if (!Array.isArray(stroke) || !stroke.length
+        || !stroke.every(point => isDrawingPointInRegion(part, point))) {
+        return false;
+    }
+    for (let index = 1; index < stroke.length; index++) {
+        const start = stroke[index - 1];
+        const end = stroke[index];
+        const distance = Math.max(Math.abs(end.x - start.x), Math.abs(end.y - start.y));
+        const samples = Math.ceil(distance / 0.02);
+        for (let sample = 1; sample < samples; sample++) {
+            const progress = sample / samples;
+            const point = {
+                x: start.x + (end.x - start.x) * progress,
+                y: start.y + (end.y - start.y) * progress
+            };
+            if (!isDrawingPointInRegion(part, point)) return false;
+        }
+    }
+    return true;
+}
 
 function createGameServer(options = {}) {
     const app = express();
@@ -29,6 +99,7 @@ function createGameServer(options = {}) {
     const requestWindows = new Map();
     const turnDisconnectGraceMs = options.turnDisconnectGraceMs ?? 60000;
     const transferTimeoutMs = options.transferTimeoutMs ?? 60000;
+    const drawingTimeoutMs = options.drawingTimeoutMs ?? 45000;
     const idleRoomMs = options.idleRoomMs ?? 2 * 60 * 1000;
     const rollRandomInt = options.rollRandomInt || crypto.randomInt;
 
@@ -117,6 +188,7 @@ function createGameServer(options = {}) {
             ammo: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 },
             miss: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 },
             weapons: { 1: "gun", 2: "gun", 3: "gun", 4: "gun", 5: "gun" },
+            weaponSelected: { 1: false, 2: false, 3: false, 4: false, 5: false },
             drawings: { 1: {}, 2: {}, 3: {}, 4: {}, 5: {} }
         };
     }
@@ -143,6 +215,14 @@ function createGameServer(options = {}) {
         );
     }
 
+    function pendingWeaponPosition(player) {
+        return POSITIONS.find(position =>
+            player.positions[position] === 4
+            && !player.eliminated[position]
+            && !player.weaponSelected[position]
+        ) || null;
+    }
+
     function publicRoom(room) {
         const pendingTransfer = room.pendingTransfer
             ? {
@@ -153,6 +233,13 @@ function createGameServer(options = {}) {
                 fromPos: room.pendingTransfer.fromPos,
                 bullets: room.pendingTransfer.bullets,
                 options: [...room.pendingTransfer.options]
+            }
+            : null;
+        const pendingDraw = room.pendingDraw
+            ? {
+                playerId: room.pendingDraw.playerId,
+                position: room.pendingDraw.position,
+                step: room.pendingDraw.step
             }
             : null;
 
@@ -170,6 +257,7 @@ function createGameServer(options = {}) {
                 eliminated: { ...player.eliminated },
                 ammo: { ...player.ammo },
                 weapons: { ...player.weapons },
+                weaponSelected: { ...player.weaponSelected },
                 drawings: Object.fromEntries(Object.entries(player.drawings).map(([position, parts]) =>
                     [position, JSON.parse(JSON.stringify(parts))]
                 ))
@@ -179,6 +267,7 @@ function createGameServer(options = {}) {
             canEndTurn: room.canEndTurn,
             lastRoll: room.lastRoll ? { ...room.lastRoll } : null,
             pendingTransfer,
+            pendingDraw,
             winnerId: room.winnerId,
             winnerName: room.winnerName
         };
@@ -230,10 +319,15 @@ function createGameServer(options = {}) {
         }
     }
 
+    function clearPendingDraw(room) {
+        clearRoomTimer(room, "drawTimer");
+        room.pendingDraw = null;
+    }
+
     function clearTimers(room) {
         clearRoomTimer(room, "turnTimer");
         clearRoomTimer(room, "transferTimer");
-        clearRoomTimer(room, "drawTimer");
+        clearPendingDraw(room);
         clearRoomTimer(room, "idleTimer");
     }
 
@@ -274,16 +368,15 @@ function createGameServer(options = {}) {
             player.eliminated[position] = true;
             player.positions[position] = 0;
             player.ammo[position] = 0;
+            player.weaponSelected[position] = false;
         }
-        clearRoomTimer(room, "drawTimer");
+        if (room.pendingDraw?.playerId === player.id) {
+            clearPendingDraw(room);
+        }
         if (room.pendingTransfer?.playerId === player.id) {
             clearRoomTimer(room, "transferTimer");
             room.pendingTransfer = null;
         }
-        if (room.pendingDraw?.playerId === player.id) {
-            room.pendingDraw = null;
-        }
-
         if (room.hostPlayerId === player.id) {
             room.hostPlayerId = room.players.find(candidate =>
                 candidate.connected && !candidate.left
@@ -429,6 +522,64 @@ function createGameServer(options = {}) {
         acknowledge(callback, { ok: true });
     }
 
+    function cloneDrawingParts(parts) {
+        return Object.fromEntries(Object.entries(parts).map(([part, strokes]) => [
+            part,
+            strokes.map(stroke => stroke.map(point => ({ x: point.x, y: point.y })))
+        ]));
+    }
+
+    function completePendingDraw(room, player, pending, parts, eventType) {
+        if (room.pendingDraw !== pending || player.id !== pending.playerId) return false;
+        const drawing = player.drawings[pending.position];
+        if (!validObject(drawing)) return false;
+
+        Object.assign(drawing, cloneDrawingParts(parts));
+        player.positions[pending.position]++;
+        clearPendingDraw(room);
+        room.canEndTurn = true;
+        if (room.lastRoll?.playerId === player.id && room.lastRoll.roll === pending.position) {
+            room.lastRoll = {
+                ...room.lastRoll,
+                message: eventType === "drawing_timeout"
+                    ? `Position ${pending.position}: drawing completed automatically.`
+                    : `Position ${pending.position}: drawing saved.`
+            };
+        }
+        emitRoom(room, {
+            type: eventType,
+            playerId: player.id,
+            position: pending.position,
+            step: pending.step
+        });
+        return true;
+    }
+
+    function schedulePendingDraw(room) {
+        const pending = room.pendingDraw;
+        if (!pending) return;
+        const step = DRAWING_STEPS.find(candidate => candidate.key === pending.step);
+        if (!step) return;
+        const parts = Object.fromEntries(step.parts.map(part => [part, BUILT_IN_DRAWINGS[part]]));
+
+        room.drawTimer = setTimeout(() => {
+            if (room.pendingDraw !== pending || room.phase !== "playing") return;
+            room.drawTimer = null;
+            const player = room.players.find(candidate => candidate.id === pending.playerId);
+            if (!player || player.left || player.eliminated[pending.position]) {
+                clearPendingDraw(room);
+                emitRoom(room, {
+                    type: "drawing_cancelled",
+                    playerId: pending.playerId,
+                    position: pending.position
+                });
+                return;
+            }
+            completePendingDraw(room, player, pending, parts, "drawing_timeout");
+        }, drawingTimeoutMs);
+        room.drawTimer.unref?.();
+    }
+
     function rollDice(socket, callback) {
         if (typeof callback !== "function") return;
         const membership = getMembership(socket);
@@ -438,6 +589,7 @@ function createGameServer(options = {}) {
             return fail(callback, "It is not your turn.");
         }
         if (room.pendingTransfer) return fail(callback, "Wait for the bullet transfer to finish.");
+        if (room.pendingDraw) return fail(callback, "Finish the pending drawing first.");
         if (room.hasRolled) return fail(callback, "You have already rolled this turn.");
 
         const live = POSITIONS.filter(position => !player.eliminated[position]);
@@ -446,13 +598,21 @@ function createGameServer(options = {}) {
         let message;
         if (player.eliminated[roll]) {
             message = `Rolled ${roll} → Position ${roll} was eliminated — no effect.`;
+        } else if (stage < DRAWING_STEPS.length) {
+            const drawingStep = DRAWING_STEPS[stage];
+            room.pendingDraw = {
+                playerId: player.id,
+                position: roll,
+                step: drawingStep.key
+            };
+            message = `Rolled ${roll} → Position ${roll}: Draw ${drawingStep.label}.`;
         } else if (stage < 5) {
             player.positions[roll]++;
             if (player.positions[roll] === 5) {
                 player.ammo[roll] = 1;
-                message = `Rolled ${roll} → Position ${roll}: Gun Hero unlocked! +1 bullet.`;
+                message = `Rolled ${roll} → Position ${roll}: Weapon armed! +1 bullet.`;
             } else {
-                message = `Rolled ${roll} → Position ${roll}: ${["Empty", "Head", "Body", "Face", "Gun Hero"][player.positions[roll]]} added.`;
+                message = `Rolled ${roll} → Position ${roll}: Choose a weapon to complete this position.`;
             }
         } else {
             player.ammo[roll]++;
@@ -460,9 +620,87 @@ function createGameServer(options = {}) {
         }
 
         room.hasRolled = true;
-        room.canEndTurn = true;
+        room.canEndTurn = !room.pendingDraw && pendingWeaponPosition(player) === null;
         room.lastRoll = { playerId: player.id, roll, message };
+        if (room.pendingDraw) schedulePendingDraw(room);
         emitRoom(room, { type: "roll", playerId: player.id, roll, message });
+        acknowledge(callback, { ok: true });
+    }
+
+    function submitDrawing(socket, payload, callback) {
+        if (typeof callback !== "function") return;
+        if (!validObject(payload)
+            || Object.keys(payload).some(key => !["position", "parts"].includes(key))) {
+            return fail(callback, "Invalid drawing submission.");
+        }
+        const membership = getMembership(socket);
+        if (!membership) return fail(callback, "You are no longer connected to that room.");
+        const { room, player } = membership;
+        if (room.phase !== "playing" || !isCurrentPlayer(room, player)) {
+            return fail(callback, "It is not your turn.");
+        }
+        const pending = room.pendingDraw;
+        if (!pending || pending.playerId !== player.id) {
+            return fail(callback, "There is no drawing waiting for you.");
+        }
+        if (!POSITIONS.includes(payload.position)
+            || payload.position !== pending.position
+            || player.eliminated[pending.position]) {
+            return fail(callback, "Choose the live position with the pending drawing.");
+        }
+        const step = DRAWING_STEPS.find(candidate => candidate.key === pending.step);
+        if (!step || player.positions[pending.position] !== DRAWING_STEPS.indexOf(step)) {
+            return fail(callback, "The pending drawing step is no longer valid.");
+        }
+        if (!validObject(payload.parts)) {
+            return fail(callback, "Drawing parts must be an object of point strokes.");
+        }
+
+        const partNames = Object.keys(payload.parts);
+        if (!partNames.length || partNames.some(part => !step.parts.includes(part))) {
+            return fail(callback, "Choose only parts for the pending drawing step.");
+        }
+
+        let strokeCount = 0;
+        let pointCount = 0;
+        for (const part of partNames) {
+            const strokes = payload.parts[part];
+            if (!Array.isArray(strokes) || !strokes.length) {
+                return fail(callback, "Each drawing part must contain point strokes.");
+            }
+            strokeCount += strokes.length;
+            if (strokeCount > MAX_DRAWING_STROKES) {
+                return fail(callback, "The drawing contains too many strokes.");
+            }
+            for (const stroke of strokes) {
+                if (!Array.isArray(stroke) || !stroke.length) {
+                    return fail(callback, "Each stroke must contain points.");
+                }
+                pointCount += stroke.length;
+                if (pointCount > MAX_DRAWING_POINTS) {
+                    return fail(callback, "The drawing contains too many points.");
+                }
+                for (const point of stroke) {
+                    if (!validObject(point)
+                        || Object.keys(point).length !== 2
+                        || !Object.prototype.hasOwnProperty.call(point, "x")
+                        || !Object.prototype.hasOwnProperty.call(point, "y")
+                        || !Number.isFinite(point.x)
+                        || !Number.isFinite(point.y)
+                        || point.x < 0 || point.x > 1
+                        || point.y < 0 || point.y > 1) {
+                        return fail(callback, "Drawing points must use finite coordinates from 0 to 1.");
+                    }
+                }
+                if (!isDrawingStrokeInRegion(part, stroke)) {
+                    return fail(callback, "Drawing strokes must stay inside the highlighted part region.");
+                }
+            }
+        }
+
+        if (!completePendingDraw(room, player, pending, payload.parts, "drawing_submitted")) {
+            return fail(callback, "The pending drawing is no longer active.");
+        }
         acknowledge(callback, { ok: true });
     }
 
@@ -476,20 +714,25 @@ function createGameServer(options = {}) {
             return fail(callback, "It is not your turn.");
         }
         if (room.pendingTransfer) return fail(callback, "Wait for the bullet transfer to finish.");
+        if (pendingWeaponPosition(attacker) !== null) {
+            return fail(callback, "Choose a weapon before attacking.");
+        }
         const { fromPos, targetPlayerId, targetPos } = payload;
         if (!POSITIONS.includes(fromPos) || !POSITIONS.includes(targetPos)
             || typeof targetPlayerId !== "string") {
             return fail(callback, "Choose valid positions to attack.");
         }
         if (attacker.positions[fromPos] !== 5 || attacker.eliminated[fromPos]
+            || !attacker.weaponSelected[fromPos]
             || attacker.ammo[fromPos] <= 0) {
             return fail(callback, "That shooter has no ammunition.");
         }
 
         const target = room.players.find(candidate => candidate.id === targetPlayerId);
         if (!target || target.id === attacker.id
-            || target.positions[targetPos] < 4 || target.eliminated[targetPos]) {
-            return fail(callback, "Choose a live enemy position with a gun.");
+            || target.positions[targetPos] < 4 || target.eliminated[targetPos]
+            || !target.weaponSelected[targetPos]) {
+            return fail(callback, "Choose a live enemy position with a weapon.");
         }
 
         const attackerSnapshot = JSON.parse(JSON.stringify(attacker.drawings));
@@ -499,6 +742,7 @@ function createGameServer(options = {}) {
         target.positions[targetPos] = 0;
         target.eliminated[targetPos] = true;
         target.ammo[targetPos] = 0;
+        target.weaponSelected[targetPos] = false;
         room.canEndTurn = true;
 
         const allEnemiesOut = room.players.every(candidate =>
@@ -509,6 +753,7 @@ function createGameServer(options = {}) {
             room.winnerId = attacker.id;
             room.winnerName = attacker.name;
             room.pendingTransfer = null;
+            clearPendingDraw(room);
             clearRoomTimer(room, "turnTimer");
             clearRoomTimer(room, "transferTimer");
         } else if (rescueBullets > 0) {
@@ -516,6 +761,7 @@ function createGameServer(options = {}) {
                 position !== targetPos
                 && target.positions[position] >= 4
                 && !target.eliminated[position]
+                && target.weaponSelected[position]
             );
             if (otherGuns.length) {
                 room.pendingTransfer = {
@@ -562,13 +808,17 @@ function createGameServer(options = {}) {
         const { room, player } = membership;
         if (!POSITIONS.includes(payload.position) || room.phase !== "playing"
             || !isCurrentPlayer(room, player)) return fail(callback, "Choose a valid weapon position.");
+        if (!room.hasRolled) return fail(callback, "Roll before choosing a weapon.");
         if (!["gun", "knife", "driller", "saw"].includes(payload.weapon)) {
             return fail(callback, "Choose a valid weapon.");
         }
-        if (player.positions[payload.position] !== 4 || player.eliminated[payload.position]) {
+        if (player.positions[payload.position] !== 4 || player.eliminated[payload.position]
+            || player.weaponSelected[payload.position]) {
             return fail(callback, "That position is not ready for a weapon.");
         }
         player.weapons[payload.position] = payload.weapon;
+        player.weaponSelected[payload.position] = true;
+        room.canEndTurn = pendingWeaponPosition(player) === null;
         emitRoom(room, { type: "weapon_selected", playerId: player.id, position: payload.position });
         acknowledge(callback, { ok: true });
     }
@@ -587,8 +837,9 @@ function createGameServer(options = {}) {
         if (!skip) {
             const toPos = payload.toPos;
             if (!POSITIONS.includes(toPos) || !pending.options.includes(toPos)
-                || player.eliminated[toPos] || player.positions[toPos] < 4) {
-                return fail(callback, "Choose one of the available gun positions.");
+                || player.eliminated[toPos] || player.positions[toPos] < 4
+                || !player.weaponSelected[toPos]) {
+                return fail(callback, "Choose one of the available weapon positions.");
             }
             player.ammo[toPos] += pending.bullets;
             if (player.positions[toPos] === 4) player.positions[toPos] = 5;
@@ -612,8 +863,12 @@ function createGameServer(options = {}) {
         if (room.phase !== "playing" || !isCurrentPlayer(room, player)) {
             return fail(callback, "It is not your turn.");
         }
-        if (!room.canEndTurn) return fail(callback, "Roll or make an attack before ending your turn.");
         if (room.pendingTransfer) return fail(callback, "Wait for the bullet transfer to finish.");
+        if (room.pendingDraw) return fail(callback, "Finish the pending drawing before ending your turn.");
+        if (pendingWeaponPosition(player) !== null) {
+            return fail(callback, "Choose a weapon before ending your turn.");
+        }
+        if (!room.canEndTurn) return fail(callback, "Roll or make an attack before ending your turn.");
         advanceTurn(room);
         acknowledge(callback, { ok: true });
     }
@@ -629,10 +884,10 @@ function createGameServer(options = {}) {
             return fail(callback, "At least two connected players are needed for a rematch.");
         }
 
+        clearPendingDraw(room);
         room.players.filter(candidate => !candidate.left).forEach(candidate => {
             Object.assign(candidate, emptyPlayerState());
             candidate.left = false;
-            candidate.connected = true;
         });
         room.phase = "playing";
         room.currentPlayer = room.players.findIndex(candidate => candidate.connected);
@@ -710,6 +965,9 @@ function createGameServer(options = {}) {
         socket.on("join_room", (payload, callback) => joinRoom(socket, payload, callback));
         socket.on("start_game", callback => startGame(socket, callback));
         socket.on("roll_dice", callback => rollDice(socket, callback));
+        socket.on("submit_drawing", (payload, callback) =>
+            submitDrawing(socket, payload, callback)
+        );
         socket.on("attack", (payload, callback) => attack(socket, payload, callback));
         socket.on("transfer_bullets", (payload, callback) =>
             completeTransfer(socket, payload, callback)

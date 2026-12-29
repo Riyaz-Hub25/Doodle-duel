@@ -7,7 +7,9 @@
         if (!Array.isArray(live) || live.length === 0) {
             throw new Error("rollDie requires at least one live position.");
         }
-        const due = live.filter(position => (miss[position] || 0) >= 8);
+        const maximumMisses = 8;
+        const dueThreshold = Math.max(1, maximumMisses - (live.length - 1));
+        const due = live.filter(position => (miss[position] || 0) >= dueThreshold);
         let roll;
         if (due.length) {
             roll = due.reduce((a, b) => (miss[b] > miss[a] ? b : a));

@@ -12,12 +12,13 @@ A digital adaptation of the classic **paper-and-pencil character battle game**, 
    - Rolling a position that was eliminated has no effect.
    - Rolling an already armed position adds one bullet.
 3. **Character Evolution Stages:**
-   - **Stage 0:** Waiting...
-   - **Stage 1:** Head
-   - **Stage 2:** Body & Limbs
-   - **Stage 3:** Face (Eyes & Smile)
-   - **Stage 4:** Cartoon Blaster, not yet armed
+   - **Stage 0:** Empty
+   - **Stage 1:** Head and face
+   - **Stage 2:** Body
+   - **Stage 3:** Arms and legs
+   - **Stage 4:** Weapon selected
    - **Stage 5:** Armed with one bullet
+   - Drawing steps can be completed manually in the editor or with Auto Draw. The dice-area Auto Draw toggle is OFF by default; when enabled, it automatically completes the current and future drawing steps. Local games share the toggle, while online players keep their own preference.
 4. **Attacking & Target Elimination:**
    - An **`ATTACK`** button unlocks when a player has an armed position.
    - The player can fire only at an opponent position with a gun (Stage 4 or 5); positions do not have to match.
@@ -81,12 +82,14 @@ Project root/
   - Player color accents, stage progress, mobile snap-scrolling, and next-player cycling
 - [x] **Milestone 4 — Character Drawing (Canvas):**
   - Dynamic HTML5 Canvas rendering for every position slot
-  - Progressive drawing: Head → Body/Limbs → Face → Cartoon Blaster → Ammo display
+  - Three-step drawing: head and face, body, then arms and legs; editor includes Undo, Clear, Auto Draw, and a 45-second fallback
+  - Dice-area Auto Draw toggle for automatic current/future drawing steps; default OFF, shared in local games and per-client online
 - [x] **Milestone 5 — Animated Character Battle:**
   - Ammo system: one bullet when armed, with additional bullets earned by rolling that position
   - Target selection against an opponent's live gun position (Stage 4 or 5)
   - Attack control appears only while the player has ammunition
-  - Fullscreen comic impact with screen shake and winner confetti
+  - Original hand-drawn face-off animation: gun scatters target parts, knife cuts arms/hands and legs, driller attacks the head, and saw cuts the body and arms/hands; all effects use playful ink, not gore
+  - Skip and reduced-motion support, with winner confetti after the final elimination
   - Position elimination lockouts
 - [x] **Milestone 6 — Full Game Rules & Victory System:**
   - Players are out after all 5 positions are eliminated

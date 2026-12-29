@@ -654,6 +654,25 @@ footer {
     box-shadow: none;
 }
 
+.auto-draw-toggle {
+    display: block;
+    margin: 8px auto;
+    padding: 8px 13px;
+    color: var(--muted);
+    border: 1px solid rgba(157, 184, 255, 0.3);
+    border-radius: 999px;
+    background: rgba(8, 15, 33, 0.62);
+    font-size: 11px;
+    font-weight: 850;
+    letter-spacing: 0.05em;
+}
+
+.auto-draw-toggle[aria-pressed="true"] {
+    color: #07151b;
+    border-color: rgba(53, 221, 242, 0.7);
+    background: linear-gradient(135deg, #47e3f3, #a8f078);
+}
+
 #gameMessage {
     min-height: 22px;
     margin: 12px 0 0;
@@ -761,11 +780,48 @@ footer {
 .ammo-status {
     display: flex;
     min-height: 24px;
+    flex-wrap: wrap;
     justify-content: center;
     align-items: center;
-    gap: 8px;
+    gap: 4px 8px;
     color: var(--amber) !important;
     text-shadow: 0 0 12px rgba(255, 198, 91, 0.34);
+}
+
+.weapon-status {
+    display: flex;
+    min-height: 24px;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: center;
+    gap: 4px 7px;
+}
+
+.weapon-name-badge {
+    display: inline-flex;
+    min-height: 22px;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border: 1px solid rgba(53, 221, 242, 0.38);
+    border-radius: 999px;
+    color: var(--ink);
+    background: rgba(53, 221, 242, 0.1);
+    font-size: 10px;
+    font-weight: 850;
+    letter-spacing: 0.03em;
+    white-space: nowrap;
+}
+
+.weapon-icon {
+    font-size: 12px;
+    line-height: 1;
+}
+
+.weapon-no-ammo {
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 700;
 }
 
 .ammo-charges {
@@ -782,6 +838,39 @@ footer {
     color: #ffe1a0;
     background: rgba(255, 198, 91, 0.1);
     font-size: 11px;
+}
+
+.weapon-picker {
+    display: grid;
+    gap: 6px;
+    margin-top: 8px;
+    padding: 7px;
+    border: 1px solid rgba(53, 221, 242, 0.28);
+    border-radius: 10px;
+    background: rgba(53, 221, 242, 0.06);
+}
+
+.weapon-picker-title {
+    margin: 0;
+    color: var(--cyan);
+    font-size: 10px !important;
+    letter-spacing: 0.04em;
+}
+
+.weapon-picker-options {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px;
+}
+
+.weapon-choice {
+    min-width: 0;
+    min-height: 40px;
+    padding: 5px 3px;
+    border-radius: 8px;
+    font-size: 10px;
+    font-weight: 800;
+    line-height: 1.1;
 }
 
 .visually-hidden {
@@ -1195,23 +1284,33 @@ footer {
     #gameScreen > footer { grid-area: footer; }
 }
 
-@media (max-width: 859px) {
+@media (max-width: 859.5px) {
     #gameScreen .turn-box {
         position: fixed;
         z-index: 30;
         left: max(8px, env(safe-area-inset-left));
         right: max(8px, env(safe-area-inset-right));
+        top: auto;
         bottom: max(8px, env(safe-area-inset-bottom));
     }
     #gameScreen .leave-game-btn {
-        display: none;
+        display: block;
+        grid-area: leave;
+        margin: 0;
+        padding: 8px 9px;
+        font-size: 10px;
+        letter-spacing: 0;
+        white-space: nowrap;
     }
     .container {
         min-height: calc(100vh - 28px);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
     }
 
     #gameScreen {
         gap: 16px;
+        padding-bottom: calc(180px + env(safe-area-inset-bottom));
     }
 
     #gameScreen > .subtitle {
@@ -1223,8 +1322,10 @@ footer {
         grid-template-columns: 58px minmax(0, 1fr) auto auto;
         grid-template-areas:
             "dice title attack roll"
+            "autoDraw autoDraw autoDraw autoDraw"
             "message message message message"
-            "banner banner banner banner";
+            "banner banner banner banner"
+            "next next leave leave";
         align-items: center;
         gap: 8px 10px;
         max-width: none;
@@ -1271,6 +1372,22 @@ footer {
         margin: 0;
         padding: 9px 12px;
         font-size: 11px;
+        white-space: nowrap;
+    }
+
+    .auto-draw-toggle {
+        grid-area: autoDraw;
+        margin: 0;
+        justify-self: center;
+    }
+
+    #nextTurn {
+        grid-area: next;
+        justify-self: stretch;
+        margin: 0;
+        padding: 8px 9px;
+        font-size: 10px;
+        letter-spacing: 0;
         white-space: nowrap;
     }
 
@@ -1323,8 +1440,10 @@ footer {
         grid-template-areas:
             "dice title title"
             "dice roll attack"
+            "autoDraw autoDraw autoDraw"
             "message message message"
-            "banner banner banner";
+            "banner banner banner"
+            "next next leave";
         gap: 7px 9px;
         padding: 10px;
     }
@@ -1342,19 +1461,63 @@ footer {
         letter-spacing: 0;
     }
 
+    .auto-draw-toggle {
+        padding: 7px 12px;
+        font-size: 10px;
+    }
+
     .game-board {
         grid-template-columns: minmax(0, 1fr);
+        gap: 8px;
+    }
+
+    #gameScreen .board-player {
+        padding: 14px 10px 12px;
     }
 
     .slots-row {
-        display: grid;
-        grid-template-columns: repeat(5, minmax(0, 1fr));
-        gap: 5px;
-        overflow: visible;
+        display: flex;
+        align-items: stretch;
+        gap: 7px;
+        overflow-x: auto;
+        overflow-y: hidden;
         padding: 3px 2px 10px;
+        scroll-snap-type: x proximity;
     }
+
     .slots-row .slot {
+        flex: 0 0 116px;
         min-width: 0;
+        padding: 9px 7px 10px;
+        scroll-snap-align: start;
+    }
+
+    .slots-row .slot strong {
+        margin-bottom: 3px;
+        font-size: 10px;
+        line-height: 1.1;
+        white-space: nowrap;
+    }
+
+    .slots-row .stage-pips {
+        gap: 4px;
+        margin: 4px 0;
+    }
+
+    .slots-row .stage-pips span {
+        width: 6px;
+        height: 6px;
+    }
+
+    .slots-row .character-canvas {
+        max-width: 144px;
+        margin: 4px auto;
+    }
+
+    .slots-row .slot p {
+        margin-top: 4px;
+        font-size: 10px;
+        line-height: 1.2;
     }
 
     .slots-row::-webkit-scrollbar {
@@ -1393,36 +1556,194 @@ footer {
     }
 }
 
+@media (max-width: 859.5px) and (orientation: landscape) and (max-height: 600px) {
+    #gameScreen {
+        display: grid;
+        grid-template-columns: minmax(150px, 25%) minmax(0, 1fr);
+        grid-template-areas:
+            "title title"
+            "subtitle subtitle"
+            "turn board"
+            "footer footer";
+        align-items: start;
+        gap: 7px 12px;
+        padding-bottom: 0;
+    }
+
+    #gameScreen > h1 { grid-area: title; }
+    #gameScreen > .subtitle { grid-area: subtitle; margin-top: -10px; }
+    #gameScreen .turn-box {
+        position: relative;
+        grid-area: turn;
+        width: 100%;
+        max-width: none;
+        margin: 0;
+        padding: 9px 9px 62px;
+        grid-template-columns: 42px minmax(0, 1fr);
+        grid-template-areas:
+            "dice title"
+            "dice roll"
+            "autoDraw autoDraw"
+            "message message"
+            "attack attack"
+            "banner banner";
+        gap: 3px 6px;
+        text-align: left;
+    }
+
+    #gameScreen .turn-box h2 {
+        font-size: 12px;
+    }
+
+    #gameScreen .dice-face {
+        width: 42px;
+        height: 42px;
+        border-radius: 12px;
+    }
+
+    #gameScreen .dice-face span {
+        font-size: 24px;
+    }
+
+    #gameScreen #submitPage,
+    #gameScreen #attackModeBtn,
+    #gameScreen #nextTurn,
+    #gameScreen .leave-game-btn {
+        width: 100%;
+        margin: 0;
+        padding: 6px 2px;
+        font-size: 9px;
+        letter-spacing: 0;
+        white-space: nowrap;
+    }
+
+    #gameScreen .auto-draw-toggle {
+        width: max-content;
+        min-height: 30px;
+        padding: 5px 10px;
+        font-size: 9px;
+    }
+
+    #gameScreen #nextTurn,
+    #gameScreen .leave-game-btn {
+        position: absolute;
+        bottom: 9px;
+        width: calc(50% - 14px);
+        min-height: 44px;
+        grid-area: auto;
+    }
+
+    #gameScreen #nextTurn {
+        left: 9px;
+    }
+
+    #gameScreen .leave-game-btn {
+        right: 9px;
+    }
+
+    #gameScreen #gameMessage {
+        font-size: 11px;
+    }
+
+    #gameScreen #gameBoard {
+        grid-area: board;
+        min-width: 0;
+    }
+
+    #gameScreen .game-board {
+        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        gap: 8px;
+        min-width: 0;
+    }
+
+    #gameScreen .board-player {
+        min-width: 0;
+        padding: 10px 8px;
+    }
+
+    #gameScreen .slots-row {
+        display: flex;
+        gap: 6px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        padding: 3px 2px 8px;
+        scroll-snap-type: x proximity;
+    }
+
+    #gameScreen .slots-row .slot {
+        flex: 0 0 112px;
+        min-width: 0;
+        padding: 8px 6px;
+        scroll-snap-align: start;
+    }
+
+    #gameScreen .slots-row .slot strong {
+        margin-bottom: 3px;
+        font-size: 10px;
+        line-height: 1.1;
+        white-space: nowrap;
+    }
+
+    #gameScreen .slots-row .stage-pips {
+        gap: 4px;
+        margin: 4px 0;
+    }
+
+    #gameScreen .slots-row .stage-pips span {
+        width: 6px;
+        height: 6px;
+    }
+
+    #gameScreen .slots-row .character-canvas {
+        max-width: 144px;
+        margin: 4px auto;
+    }
+
+    #gameScreen .slots-row .slot p {
+        margin-top: 4px;
+        font-size: 10px;
+        line-height: 1.2;
+    }
+
+    #gameScreen > footer {
+        grid-area: footer;
+    }
+}
+
 .kill-fx {
     position: fixed;
     z-index: 100;
     inset: 0;
-    display: grid;
-    place-items: center;
-    background: rgba(10, 12, 25, 0.82);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 12px;
+    padding: 20px 12px;
+    background: rgba(10, 12, 25, 0.9);
 }
 .kill-fx canvas {
     width: min(720px, calc(100vw - 24px));
     height: auto;
     border: 3px solid #ffd45a;
     border-radius: 16px;
+    box-shadow: 0 0 38px rgba(53, 221, 242, 0.2);
 }
 .kill-fx-label {
-    position: absolute;
-    left: 50%;
-    bottom: 18%;
-    transform: translateX(-50%);
-    padding: 8px 12px;
+    max-width: min(720px, calc(100vw - 32px));
+    padding: 8px 14px;
     border-radius: 999px;
     background: #fff;
     color: #20243a;
     font-weight: 900;
+    line-height: 1.3;
+    text-align: center;
 }
 .kill-fx-skip {
     position: absolute;
     z-index: 2;
-    right: 18px;
-    top: 18px;
+    top: max(12px, env(safe-area-inset-top));
+    right: max(12px, env(safe-area-inset-right));
 }
 .rejoin-actions {
     display:flex;
@@ -1439,5 +1760,125 @@ footer {
         animation-duration: 0.01ms !important;
         animation-iteration-count: 1 !important;
         transition-duration: 0.01ms !important;
+    }
+}
+
+.slot.drawing-active {
+    z-index: 2;
+    grid-column: 1 / -1;
+    justify-self: center;
+    width: min(100%, 560px);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent), 0 0 24px rgba(53, 221, 242, 0.18);
+    transform: none;
+}
+
+.slot.drawing-active:hover {
+    transform: none;
+}
+
+.drawing-editor {
+    display: grid;
+    gap: 9px;
+    width: 100%;
+    text-align: left;
+}
+
+.drawing-editor-heading {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 5px 10px;
+    color: var(--ink);
+    font-size: 12px;
+}
+
+.drawing-editor-heading output {
+    color: var(--amber);
+    font-weight: 850;
+    font-variant-numeric: tabular-nums;
+}
+
+.drawing-part-picker,
+.drawing-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+}
+
+.drawing-part-btn,
+.drawing-action-btn {
+    min-height: 44px;
+    padding: 7px 10px;
+    font-size: 10px;
+    letter-spacing: 0.02em;
+}
+
+.drawing-part-btn[aria-pressed="true"] {
+    border-color: var(--cyan);
+    background: rgba(53, 221, 242, 0.16);
+    color: var(--ink);
+}
+
+.drawing-editor-canvas {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 4 / 3;
+    border: 1px solid rgba(32, 36, 58, 0.28);
+    border-radius: 10px;
+    background: #edf1fb;
+    cursor: crosshair;
+    touch-action: none;
+}
+
+.drawing-region-hint {
+    margin: -3px 0 0;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 650;
+    text-align: center;
+}
+
+.drawing-action-btn:disabled {
+    cursor: not-allowed;
+    opacity: 0.48;
+}
+
+.drawing-done-btn {
+    min-height: 44px;
+    padding: 7px 13px;
+    background: linear-gradient(135deg, var(--cyan), #7ce8ff);
+    color: #091426;
+    font-size: 10px;
+    font-weight: 900;
+}
+
+@media (max-width: 860px) {
+    .slots-row .slot .weapon-picker-title {
+        white-space: normal;
+        overflow-wrap: anywhere;
+        text-align: center;
+    }
+
+    .slots-row .slot.drawing-active {
+        flex: 0 0 min(82vw, 460px);
+        width: auto;
+        justify-self: auto;
+        padding: 9px;
+    }
+
+    .drawing-editor {
+        gap: 7px;
+    }
+
+    .drawing-part-btn,
+    .drawing-action-btn,
+    .drawing-done-btn {
+        min-height: 44px;
+        padding: 8px 10px;
+        font-size: 10px;
     }
 }
