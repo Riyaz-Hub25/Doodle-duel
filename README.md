@@ -80,6 +80,7 @@ Project root/
   - Positions 1, 2, 3, 4, 5 per player column
   - Turn indicator & animated 1–5 die mapped directly to matching positions
   - Player color accents, stage progress, mobile snap-scrolling, and next-player cycling
+  - Compact dice/turn panel; Auto Draw and Leave Game are grouped in the top-right options menu
 - [x] **Milestone 4 — Character Drawing (Canvas):**
   - Dynamic HTML5 Canvas rendering for every position slot
   - Three-step drawing: head and face, body, then arms and legs; editor includes Undo, Clear, Auto Draw, and a 45-second fallback

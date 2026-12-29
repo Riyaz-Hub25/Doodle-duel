@@ -114,6 +114,16 @@
 
         <!-- GAME BOARD -->
         <section id="gameScreen" class="hidden">
+            <button id="gameOptionsButton" class="game-options-button" type="button"
+                    aria-label="Open game options" aria-expanded="false" aria-controls="gameOptionsMenu">
+                <span aria-hidden="true">⚙</span>
+            </button>
+            <div id="gameOptionsMenu" class="game-options-menu hidden" role="group" aria-label="Game options">
+                <button id="autoDrawToggle" class="auto-draw-toggle" type="button" aria-pressed="false">
+                    AUTO DRAW: OFF
+                </button>
+                <button id="leaveGameBtn" class="secondary-btn game-option-leave" type="button">LEAVE GAME</button>
+            </div>
             <h1>GAME ARENA</h1>
             <p class="subtitle">The Pencil Battle Begins</p>
 
@@ -125,14 +135,10 @@
                     <span>?</span>
                 </div>
                 <button id="submitPage">ROLL DICE</button>
-                <button id="autoDrawToggle" class="auto-draw-toggle" type="button" aria-pressed="false">
-                    AUTO DRAW: OFF
-                </button>
 
                 <p id="gameMessage" aria-live="polite" tabindex="-1">Ready to roll...</p>
                 <div id="attackBanner" class="attack-banner hidden" aria-live="polite"></div>
                 <button id="nextTurn" class="secondary-btn hidden">NEXT PLAYER</button>
-                <button id="leaveGameBtn" class="secondary-btn leave-game-btn" type="button">LEAVE GAME</button>
             </div>
 
             <div id="gameBoard" class="game-board"></div>

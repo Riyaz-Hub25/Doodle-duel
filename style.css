@@ -560,6 +560,7 @@ footer {
 /* Game arena */
 
 #gameScreen {
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: 18px;
@@ -580,7 +581,7 @@ footer {
     width: 100%;
     max-width: 440px;
     margin: 0 auto;
-    padding: 21px;
+    padding: 16px;
     border: 1px solid rgba(157, 184, 255, 0.22);
     border-radius: 20px;
     background: linear-gradient(145deg, rgba(25, 40, 78, 0.96), rgba(15, 25, 52, 0.96));
@@ -602,9 +603,9 @@ footer {
 }
 
 .dice-face {
-    width: 88px;
-    height: 88px;
-    margin: 16px auto 12px;
+    width: 72px;
+    height: 72px;
+    margin: 12px auto 8px;
     display: grid;
     place-items: center;
     color: var(--ink);
@@ -618,7 +619,7 @@ footer {
 
 .dice-face span {
     font-family: "Segoe UI", system-ui, sans-serif;
-    font-size: 48px;
+    font-size: 40px;
     font-weight: 950;
     line-height: 1;
     text-shadow: 0 0 18px rgba(53, 221, 242, 0.35);
@@ -634,8 +635,8 @@ footer {
 
 #submitPage {
     display: block;
-    margin: 10px auto;
-    padding: 12px 28px;
+    margin: 7px auto;
+    padding: 10px 22px;
     color: #05131c;
     border: 1px solid rgba(255, 255, 255, 0.24);
     border-radius: 13px;
@@ -671,6 +672,54 @@ footer {
     color: #07151b;
     border-color: rgba(53, 221, 242, 0.7);
     background: linear-gradient(135deg, #47e3f3, #a8f078);
+}
+
+.game-options-button {
+    position: fixed;
+    z-index: 45;
+    top: max(12px, env(safe-area-inset-top));
+    right: max(12px, env(safe-area-inset-right));
+    display: grid;
+    width: 44px;
+    height: 44px;
+    place-items: center;
+    padding: 0;
+    color: var(--ink);
+    border: 1px solid rgba(157, 184, 255, 0.4);
+    border-radius: 14px;
+    background: linear-gradient(145deg, rgba(25, 40, 78, 0.98), rgba(15, 25, 52, 0.98));
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    font-size: 24px;
+    line-height: 1;
+}
+
+.game-options-button:hover,
+.game-options-button[aria-expanded="true"] {
+    color: var(--cyan);
+    border-color: var(--cyan);
+}
+
+.game-options-menu {
+    position: fixed;
+    z-index: 46;
+    top: max(62px, calc(env(safe-area-inset-top) + 52px));
+    right: max(12px, env(safe-area-inset-right));
+    display: grid;
+    width: min(220px, calc(100vw - 24px));
+    gap: 10px;
+    padding: 12px;
+    border: 1px solid rgba(157, 184, 255, 0.3);
+    border-radius: 16px;
+    background: linear-gradient(145deg, rgba(25, 40, 78, 0.98), rgba(15, 25, 52, 0.98));
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.38);
+    backdrop-filter: blur(14px);
+}
+
+.game-options-menu .auto-draw-toggle,
+.game-option-leave {
+    width: 100%;
+    min-height: 42px;
+    margin: 0;
 }
 
 #gameMessage {
@@ -1265,7 +1314,7 @@ footer {
 @media (min-width: 860px) {
     #gameScreen {
         display: grid;
-        grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
+        grid-template-columns: minmax(250px, 300px) minmax(0, 1fr);
         grid-template-areas:
             "title title"
             "subtitle subtitle"
@@ -1293,15 +1342,6 @@ footer {
         top: auto;
         bottom: max(8px, env(safe-area-inset-bottom));
     }
-    #gameScreen .leave-game-btn {
-        display: block;
-        grid-area: leave;
-        margin: 0;
-        padding: 8px 9px;
-        font-size: 10px;
-        letter-spacing: 0;
-        white-space: nowrap;
-    }
     .container {
         min-height: calc(100vh - 28px);
         -webkit-backdrop-filter: none;
@@ -1310,7 +1350,7 @@ footer {
 
     #gameScreen {
         gap: 16px;
-        padding-bottom: calc(180px + env(safe-area-inset-bottom));
+        padding-bottom: calc(136px + env(safe-area-inset-bottom));
     }
 
     #gameScreen > .subtitle {
@@ -1322,14 +1362,13 @@ footer {
         grid-template-columns: 58px minmax(0, 1fr) auto auto;
         grid-template-areas:
             "dice title attack roll"
-            "autoDraw autoDraw autoDraw autoDraw"
             "message message message message"
             "banner banner banner banner"
-            "next next leave leave";
+            "next next next next";
         align-items: center;
-        gap: 8px 10px;
+        gap: 6px 9px;
         max-width: none;
-        padding: 12px 14px;
+        padding: 9px 11px;
         text-align: left;
     }
 
@@ -1370,15 +1409,9 @@ footer {
     #submitPage {
         grid-area: roll;
         margin: 0;
-        padding: 9px 12px;
+        padding: 8px 10px;
         font-size: 11px;
         white-space: nowrap;
-    }
-
-    .auto-draw-toggle {
-        grid-area: autoDraw;
-        margin: 0;
-        justify-self: center;
     }
 
     #nextTurn {
@@ -1440,12 +1473,11 @@ footer {
         grid-template-areas:
             "dice title title"
             "dice roll attack"
-            "autoDraw autoDraw autoDraw"
             "message message message"
             "banner banner banner"
-            "next next leave";
+            "next next next";
         gap: 7px 9px;
-        padding: 10px;
+        padding: 8px;
     }
 
     .dice-face {
@@ -1459,11 +1491,6 @@ footer {
         padding: 8px 9px;
         font-size: 10px;
         letter-spacing: 0;
-    }
-
-    .auto-draw-toggle {
-        padding: 7px 12px;
-        font-size: 10px;
     }
 
     .game-board {
@@ -1583,7 +1610,6 @@ footer {
         grid-template-areas:
             "dice title"
             "dice roll"
-            "autoDraw autoDraw"
             "message message"
             "attack attack"
             "banner banner";
@@ -1607,8 +1633,7 @@ footer {
 
     #gameScreen #submitPage,
     #gameScreen #attackModeBtn,
-    #gameScreen #nextTurn,
-    #gameScreen .leave-game-btn {
+    #gameScreen #nextTurn {
         width: 100%;
         margin: 0;
         padding: 6px 2px;
@@ -1617,28 +1642,11 @@ footer {
         white-space: nowrap;
     }
 
-    #gameScreen .auto-draw-toggle {
-        width: max-content;
-        min-height: 30px;
-        padding: 5px 10px;
-        font-size: 9px;
-    }
-
-    #gameScreen #nextTurn,
-    #gameScreen .leave-game-btn {
+    #gameScreen #nextTurn {
         position: absolute;
         bottom: 9px;
-        width: calc(50% - 14px);
         min-height: 44px;
         grid-area: auto;
-    }
-
-    #gameScreen #nextTurn {
-        left: 9px;
-    }
-
-    #gameScreen .leave-game-btn {
-        right: 9px;
     }
 
     #gameScreen #gameMessage {

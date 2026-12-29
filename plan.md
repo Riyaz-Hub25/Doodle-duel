@@ -158,6 +158,7 @@ No new files are planned. If implementation requires one, add its Express route 
 - [x] T017 [US5, US8] [Approved follow-up] Constrain manual strokes to the highlighted head/face, body, or limb regions; validate the same point/path bounds online and keep Auto Draw/timeout strokes inside their part regions.
 - [x] T019 [US5, US8] [Approved follow-up] Keep saved character parts visible and show faint guides for remaining parts while accepting strokes only in the active highlighted drawing region.
 - [x] T020 [US5, US8] [Approved follow-up] Add a dice-area Auto Draw toggle that completes current and future drawing steps when enabled, preserves manual editing when disabled, and remains client-local online.
+- [x] T021 [US3, US5] [Approved follow-up] Move Auto Draw and Leave Game into an accessible, non-reflowing top-right options popover and compact the dice/turn panel to expose more board area.
 
 ### Phase 3: Weapon choice
 
